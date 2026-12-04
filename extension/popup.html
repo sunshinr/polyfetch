@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="popup.css" />
+    <title>PolyFetch 接管下载</title>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="logo">⬇</span>
+        <strong>PolyFetch</strong>
+      </div>
+      <span id="status" class="status off" data-testid="status">检测中…</span>
+    </header>
+
+    <div class="toolbar">
+      <button id="download-all" class="primary">全部交给 PolyFetch</button>
+      <button id="clear">清空列表</button>
+    </div>
+
+    <ul id="capture-list" class="capture-list"></ul>
+    <p id="empty" class="empty">还没有嗅探到资源。播放视频、点击文件链接或刷新页面后，这里会出现可接管的下载。</p>
+
+    <details class="settings" id="settings">
+      <summary>桥设置</summary>
+      <label>
+        端口
+        <input id="port" type="number" min="1" max="65535" value="17610" />
+      </label>
+      <button id="save-port">保存并重新连接</button>
+      <p class="hint">对应 PolyFetch 设置面板「浏览器桥」；端口被占用时会自动递增，实际生效端口以 /ping 探测结果为准。</p>
+    </details>
+
+    <div id="toast" class="toast hidden"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

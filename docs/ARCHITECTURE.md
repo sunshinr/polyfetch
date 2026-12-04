@@ -14,9 +14,12 @@ polyfetch/
 │   ├── Cargo.toml          # path 依赖 engine = { path = "../engine" }
 │   ├── tauri.conf.json     # productName=PolyFetch / identifier=com.polyfetch.app / frontendDist=../dist
 │   └── src/lib.rs          # #[tauri::command] 注册与 Builder 装配
+│   └── src/bridge.rs       # 浏览器扩展本地桥服务（axum，127.0.0.1 + Bearer token，见 §5）
 ├── engine/                 # 下载引擎纯库 crate（不依赖 tauri / UI，可独立测试）
 │   ├── Cargo.toml
 │   └── src/                # probe / chunker / scheduler / worker / persist / rate_limit / types / media + lib.rs（EngineHandle 门面）
+├── extension/              # MV3 浏览器扩展（不入 Rust workspace，git 入库；见 docs/BROWSER_EXTENSION.md）
+├── .e2e/                   # CDP 驱动的 GUI E2E 脚本（e2e_drive / e2e_v2 / e2e_media / e2e_bridge + range-server.mjs）
 └── docs/ARCHITECTURE.md    # 本文档
 ```
 
@@ -174,10 +177,10 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 | `download_video` | `url: String`, `save_dir: String`, `options?: TaskOptions`, `video_format_id?: String`, `audio_format_id?: String`, `keep_temp?: bool` | `VideoTask`（camelCase：`id/title/webpageUrl/videoTrackId/audioTrackId/tempDir/outputPath/keepTemp/status`） | 启动视频下载（内部重新 parse → 按格式 id 选轨，`None`=best → 双轨 `create_task` → 后台编排合并）。返回后实时状态走 `video-progress` 事件与 `query_video_status`。 |
 | `cancel_video` | `video_task_id: String` | `()` | 取消视频任务（任意阶段，幂等；终态 no-op）：取消双轨、杀 yt-dlp/ffmpeg 子进程、清临时目录与半成品。 |
 | `query_video_status` | `video_task_id: String` | `VideoTaskStatus`（serde snake_case：`"parsing"` \| `{"downloading_tracks":{video,audio}}` \| `"merging"` \| `{"completed":{path}}` \| `{"failed":msg}` \| `"cancelled"`） | 视频任务状态机快照（兜底 / 首帧填充）。 |
-| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy, mediaYtDlpPath, mediaFfmpegPath}` | 读取应用设置（工具路径为可选字符串，`null`=自动发现）。 |
-| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理 / **yt-dlp、ffmpeg 路径**）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；纯前端偏好「默认线程数」存 localStorage）。**工具路径校验**：填了但路径不存在 → 保存即报错（不静默回退）；空=自动发现（`PATH` → WinGet 标准落点）。 |
+| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy, mediaYtDlpPath, mediaFfmpegPath, bridgeEnabled, bridgePort}` | 读取应用设置（工具路径为可选字符串，`null`=自动发现）。 |
+| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理 / **yt-dlp、ffmpeg 路径**）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；纯前端偏好「默认线程数」存 localStorage）。**工具路径校验**：填了但路径不存在 → 保存即报错（不静默回退）；空=自动发现（`PATH` → WinGet 标准落点）。**桥热更新**：`bridgeEnabled`/`bridgePort` 变化时停旧桥（graceful shutdown）并按新配置重绑端口、重写握手文件；关桥时删除 `bridge.json`。 |
 
-事件转发：setup 内两个常驻循环 —— `subscribe()` → `task-progress`（既有），`subscribe_video()` → `video-progress`（camelCase `VideoProgress{videoTaskId,title,status,videoTrackId?,audioTrackId?}`）；Lagged 优雅跳过，模式一致。
+事件转发：setup 内两个常驻循环 —— `subscribe()` → `task-progress`（既有），`subscribe_video()` → `video-progress`（camelCase `VideoProgress{videoTaskId,title,status,videoTrackId?,audioTrackId?}`）；Lagged 优雅跳过，模式一致。第三个事件源是**桥服务**：`bridge-task`（`{taskId, url, port}`，浏览器扩展经桥创建任务时发出，前端据此补任务行，字节进度仍走 `task-progress`）。
 
 已实现：`app_version` → `"PolyFetch 0.1.0 (engine 0.1.0)"`，用于验证 前端 → src-tauri → engine 的 IPC/依赖链路。
 
@@ -185,9 +188,7 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 
 **视频解析页签**（`data-testid=video-*`）：URL + 保存目录 + 「解析」按钮（loading 态 `video-parsing`）→ 结果头部（标题/时长/站点）+ 两组单选格式列表（视频轨按高度降序前 20：清晰度/编码/扩展名/大小；音频轨按 tbr 降序前 20；默认勾选 best，`video-format-video-i` / `video-format-audio-i`）+「开始下载」→ `download_video`。**视频任务面板**（`video-row` / `video-status`）：状态徽标 解析中 / 下载轨道(视频 xx%·音频 xx%) / 合并中 / 已完成 / 失败 / 已取消——双轨字节进度复用既有 `task-progress` 通道（按 `videoTrackId`/`audioTrackId` 挂载，合并中与终态不再消费轨道帧），行内 `data-history` 记录完整 wire 状态时间线；完成态显示输出文件名（`video-output`）；非终态提供取消（`btn-cancel-video`）；`ToolMissing` 错误显示为「未找到 yt-dlp，请在设置中指定路径或安装」。
 
-## 4. 构建命令备忘（Windows / 本机特有约束）
-
-**硬约束：所有 cargo 侧命令必须把 target 目录指到短路径 `C:\ct`。**
+## 4. 构建命令备忘（Windows / 本机特有约束）**硬约束：所有 cargo 侧命令必须把 target 目录指到短路径 `C:\ct`。**
 
 ```powershell
 # 每个新的 PowerShell 会话都要先设：
@@ -241,3 +242,27 @@ GUI E2E 与 `pnpm tauri dev` 未在本轮重跑（前端与 IPC 归下一棒；e
 **e2e_media.mjs（CDP，全链真实）**：fake yt-dlp .cmd（fixture：720p/360p 视频 + audio 音频，`http_headers` 带 UA，url 指向本地服务器）+ range-server 扩展（`preloaded` 预载真实 lavfi 生成媒体：h264/mp4 ≈9.3 MiB + aac/m4a ≈1.4 MiB，端点级 100 ms/64 KiB 慢速节流，数据落盘供 sha256）+ **真 ffmpeg 8.1.1 合并**。断言覆盖：设置面板工具路径保存（含提示文案）→ 解析 loading 态 → 标题/时长(1:01)/站点渲染 → 双组格式列表（数量 2/1、高度降序、best 默认勾选、点击单选）→ 下载状态时间线 `parsing>downloading_tracks>merging>completed`（行内 `data-history` 与实时采样双口径，含「下载轨道(视频 xx%·音频 xx%)」双轨百分比）→ 完成输出文件名（清洗后 `E2E Media _Clip_.mp4`）→ **真 ffprobe 校验恰好 1 video(h264) + 1 audio(aac) 流** → 第二任务在 downloading_tracks 中点取消 → `cancelled` + 终态隐藏取消按钮 + 首任务不受影响。清理：杀进程树、删产物/fixture/配置文件/WebView2 profile。
 
 **回归注意**：WebView2 profile 持久化 localStorage（`pf-default-connections`），强杀进程会丢最近写入——e2e_media 收尾已删除 profile；v2 的 CDP onmessage 增加了 teardown 帧防御（断言语义未变）。
+
+## 5. 浏览器桥（browser bridge，`src-tauri/src/bridge.rs` + `extension/`）
+
+让浏览器扩展把下载交给 PolyFetch 接管。完整协议、安全模型论证与 Firefox 适配注意事项见 `docs/BROWSER_EXTENSION.md`；此处只记架构要点。
+
+**模式选择**：localhost HTTP 桥（127.0.0.1 + Bearer token），非 Chrome Native Messaging——跨浏览器（Chrome/Edge/Firefox 同一套扩展）、调试容易、开发量小；TDM Fast 官方扩展的"与本机软件无缝协作"即同模式。桥与主程序同进程（Tauri setup 内 `tauri::async_runtime::block_on(restart_bridge(...))` spawn axum）。
+
+**路由表**（axum，`bridge::build_router`）：
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/ping` | 免 | `{ok, version, port, token}` 发现端点（loopback + 无 ACAO 使网页读不到 token） |
+| POST | `/download` | `Authorization: Bearer <token>` | `{url, filename?, referer?, headers?}` → `engine.create_task`（referer/headers 合并进 `TaskOptions.headers`；保存目录=系统下载目录，`POLYFETCH_BRIDGE_SAVE_DIR` env 可覆盖）；成功 `{taskId}` 并向前端 emit `bridge-task` 事件；401/400/413/500 JSON 错误体 |
+| OPTIONS | * | — | CORS 预检：`chrome-extension://` / `moz-extension://` Origin → 204 + allow 头（ACAO 回显 Origin）；其余 → 403 无 ACAO |
+
+**安全模型（纵深）**：① 只绑 loopback；② 写请求 Bearer token（32 字节 OS 熵 hex，随桥启动生成）；③ CORS 只放行扩展 Origin（网页带 `Authorization` 必触发预检被拒）；④ Host 必须是 loopback（杀 DNS rebinding）；⑤ body 64 KiB 上限（413）。
+
+**握手与端口**：`%APPDATA%/com.polyfetch.app/bridge.json` `{port, token}` 原子写；端口取 `AppConfig.bridgePort`（默认 17610），占用时递增重试 ≤10 次，实际端口写回握手文件；`set_app_config` 检测 `bridgeEnabled`/`bridgePort` 变化 → 停旧桥（watch-channel graceful shutdown）+ 重绑；关桥删除握手文件。
+
+**GUI 事件链路**：桥任务不在前端 React state 里诞生 → `bridge-task` 事件（`{taskId, url, port}`）由 `App.tsx` 监听补行（`query_progress` 初始快照），随后字节进度复用 `task-progress` 通道，操作（暂停/恢复/取消）与 GUI 自建任务完全一致。
+
+**扩展结构**（`extension/`，MV3，纯原生 JS）：`background.js`（service worker：端口发现 + token 缓存、`webRequest.onResponseStarted` 嗅探 video/audio/octet-stream/zip/pdf 及 ≥8MiB 大文件、contextMenus 三类右键接管、popup 消息总线、badge）、`content.js`（页面 `a[href]` 后缀扫描增量并入列表 + 接管 toast）、`popup.html/js/css`（嗅探列表 + 全部接管 + 连接徽标 + 桥端口设置，中文）、`icons/`（ffmpeg 由 tauri 图标 scale 生成）。嗅探去重（同 URL 一次）、内存上限 500 条、镜像 `storage.session`。
+
+**测试**：`bridge.rs` `#[cfg(test)]` 10 项（握手往返/目录失败/token 强度/bind 重试/401/CORS 分支/Host 403/413/端到端下载+header 逐请求到达+sha256/错误码映射）+ `lib.rs` bridge 配置 1 项；E2E `.e2e/e2e_bridge.mjs` 29 断言（真实 dev + 真实 4 MiB range-server：ping 一致性 → Bearer 建任务 → GUI 行 completed → 落盘 sha256 → 全套安全断言）。

@@ -12,14 +12,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod bridge;
+
 /// Shared application state: one engine handle serves every task, plus the
-/// persisted app configuration (mirror of the engine's `EngineConfig`).
+/// persisted app configuration (mirror of the engine's `EngineConfig`) and
+/// the optional browser-extension bridge runtime.
 pub struct AppState {
     pub engine: Arc<EngineHandle>,
     pub config: Mutex<AppConfig>,
     /// JSON file backing `AppConfig`; empty when the platform config dir is
     /// unavailable (config then lives in memory only).
     pub config_path: Option<PathBuf>,
+    /// Live bridge server (browser extension); `None` when disabled or the
+    /// startup spawn failed. Shutdown + rebind happens on config change.
+    pub bridge: Mutex<Option<bridge::BridgeHandle>>,
+    /// `%APPDATA%/com.polyfetch.app/bridge.json` handshake file path.
+    pub bridge_handshake_path: Option<PathBuf>,
+    /// Where bridge downloads land (Downloads dir, env-overridable).
+    pub bridge_save_dir: PathBuf,
 }
 
 /// Frontend-facing application settings (camelCase on the wire).
@@ -47,6 +57,11 @@ pub struct AppConfig {
     /// Explicit ffmpeg executable path for the media pipeline. Same rules as
     /// `media_yt_dlp_path`.
     pub media_ffmpeg_path: Option<String>,
+    /// Browser-extension bridge service toggle (localhost HTTP, default on).
+    pub bridge_enabled: bool,
+    /// Bridge listen port (first attempt; occupied ports increment up to
+    /// 10 tries and the winning port is written to the handshake file).
+    pub bridge_port: u16,
 }
 
 impl Default for AppConfig {
@@ -57,6 +72,8 @@ impl Default for AppConfig {
             default_proxy: None,
             media_yt_dlp_path: None,
             media_ffmpeg_path: None,
+            bridge_enabled: true,
+            bridge_port: bridge::DEFAULT_BRIDGE_PORT,
         }
     }
 }
@@ -81,6 +98,9 @@ impl AppConfig {
                 Some(p) => Some(p.trim().to_string()),
                 None => None,
             };
+        }
+        if self.bridge_port == 0 {
+            self.bridge_port = bridge::DEFAULT_BRIDGE_PORT;
         }
         self
     }
@@ -284,11 +304,17 @@ fn get_app_config(state: State<'_, AppState>) -> AppConfig {
 /// running tasks immediately).
 #[tauri::command]
 async fn set_app_config(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> Result<AppConfig, String> {
     let normalized = config.normalized();
     normalized.validated()?;
+    let bridge_changed = {
+        let old = state.config.lock().unwrap().clone();
+        old.bridge_enabled != normalized.bridge_enabled
+            || old.bridge_port != normalized.bridge_port
+    };
     {
         let mut guard = state.config.lock().unwrap();
         *guard = normalized.clone();
@@ -297,7 +323,55 @@ async fn set_app_config(
         .engine
         .set_config(EngineConfig::from(&normalized));
     persist_config(state.config_path.as_ref(), &normalized);
+    if bridge_changed {
+        restart_bridge(state.inner(), Some(app)).await?;
+    }
     Ok(normalized)
+}
+
+/// Stop any running bridge; if `bridge_enabled` is on, (re)spawn it from the
+/// current config (port retry + handshake rewrite). Returns the error only
+/// when the bridge is enabled but could not start. `notify` reaches the
+/// bridge so GUI rows can appear for bridge-created tasks.
+async fn restart_bridge(state: &AppState, notify: Option<tauri::AppHandle>) -> Result<(), String> {
+    // Narrow scope: the std MutexGuard must be dropped before any `.await`
+    // (a !Send guard across await would make the async command future !Send).
+    let had_running = {
+        let mut guard = state.bridge.lock().unwrap();
+        let stopped = guard.take();
+        if let Some(handle) = stopped {
+            handle.shutdown();
+            true
+        } else {
+            false
+        }
+    };
+    if had_running {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let config = state.config.lock().unwrap().clone();
+    let Some(handshake_path) = state.bridge_handshake_path.clone() else {
+        return if config.bridge_enabled {
+            Err("bridge: 系统配置目录不可用".to_string())
+        } else {
+            Ok(())
+        };
+    };
+    if !config.bridge_enabled {
+        // Remove the handshake so extensions can no longer discover the port.
+        let _ = std::fs::remove_file(&handshake_path);
+        return Ok(());
+    }
+    let handle = bridge::spawn_bridge(
+        state.engine.clone(),
+        state.bridge_save_dir.clone(),
+        config.bridge_port,
+        handshake_path,
+        notify,
+    )
+    .await?;
+    *state.bridge.lock().unwrap() = Some(handle);
+    Ok(())
 }
 
 /// Forward every engine progress frame to the webview as `task-progress`.
@@ -354,15 +428,34 @@ pub fn run() {
                 .app_config_dir()
                 .ok()
                 .map(|dir| dir.join("config.json"));
+            let handshake_path = app
+                .path()
+                .app_config_dir()
+                .ok()
+                .map(|dir| dir.join("bridge.json"));
             let config = load_config_from_disk(config_path.as_ref());
             let engine = Arc::new(EngineHandle::new_with_config(EngineConfig::from(&config))?);
+            let bridge_save_dir = bridge::resolve_save_dir(app.handle());
             app.manage(AppState {
                 engine: engine.clone(),
-                config: Mutex::new(config),
+                config: Mutex::new(config.clone()),
                 config_path,
+                bridge: Mutex::new(None),
+                bridge_handshake_path: handshake_path.clone(),
+                bridge_save_dir: bridge_save_dir.clone(),
             });
             spawn_progress_forwarder(app.handle().clone(), engine.clone());
             spawn_video_forwarder(app.handle().clone(), engine);
+            if config.bridge_enabled {
+                // The bridge is optional infrastructure: a bind/handshake
+                // failure must not take the app down — log and keep going.
+                if let Err(e) = tauri::async_runtime::block_on(restart_bridge(
+                    app.state::<AppState>().inner(),
+                    Some(app.handle().clone()),
+                )) {
+                    eprintln!("[polyfetch] bridge failed to start: {e}");
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -438,12 +531,47 @@ mod tests {
         let json = serde_json::json!({
             "maxConcurrentTasks": 4,
             "globalSpeedLimitBps": 1048576,
-            "defaultProxy": "http://p:1"
+            "defaultProxy": "http://p:1",
+            "bridgeEnabled": false,
+            "bridgePort": 20000
         });
         let c: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(c.max_concurrent_tasks, 4);
+        assert!(!c.bridge_enabled);
+        assert_eq!(c.bridge_port, 20000);
         let empty: AppConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(empty, AppConfig::default());
+    }
+
+    #[test]
+    fn bridge_config_defaults_and_normalization() {
+        let d = AppConfig::default();
+        assert!(d.bridge_enabled);
+        assert_eq!(d.bridge_port, bridge::DEFAULT_BRIDGE_PORT);
+
+        // port 0 is meaningless -> reset to the default
+        let fixed = AppConfig {
+            bridge_port: 0,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(fixed.bridge_port, bridge::DEFAULT_BRIDGE_PORT);
+        // explicit values survive
+        let fixed = AppConfig {
+            bridge_enabled: false,
+            bridge_port: 30000,
+            ..Default::default()
+        }
+        .normalized();
+        assert!(!fixed.bridge_enabled);
+        assert_eq!(fixed.bridge_port, 30000);
+
+        // legacy config files (no bridge keys) still load with defaults
+        let legacy: AppConfig =
+            serde_json::from_value(serde_json::json!({ "maxConcurrentTasks": 2 })).unwrap();
+        assert_eq!(legacy.max_concurrent_tasks, 2);
+        assert_eq!(legacy.bridge_enabled, true);
+        assert_eq!(legacy.bridge_port, bridge::DEFAULT_BRIDGE_PORT);
     }
 
     #[test]

@@ -31,6 +31,8 @@ interface AppConfigDto {
   defaultProxy: string | null;
   mediaYtDlpPath: string | null;
   mediaFfmpegPath: string | null;
+  bridgeEnabled: boolean;
+  bridgePort: number;
 }
 
 /** Mirrors engine TaskOptions (camelCase serde wire format). */
@@ -329,6 +331,8 @@ function App() {
   const [setProxy, setSetProxy] = useState("");
   const [setYtDlp, setSetYtDlp] = useState("");
   const [setFfmpeg, setSetFfmpeg] = useState("");
+  const [setBridge, setSetBridge] = useState(true);
+  const [setBridgePort, setSetBridgePort] = useState("17610");
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
   // Engine-side concurrency value returned by get_app_config (kept and sent
   // back unchanged on save; the UI does not expose it).
@@ -353,6 +357,34 @@ function App() {
       .catch(() => {});
   }, []);
 
+  // Bridge-created tasks (browser extension → localhost bridge → engine):
+  // the GUI never invoked create_task for them, so the `bridge-task` event
+  // appends the row here; byte progress then rides the normal task-progress
+  // stream (same as GUI-created tasks).
+  useEffect(() => {
+    type BridgeTaskPayload = { taskId: string; url: string };
+    const p = listen<BridgeTaskPayload>("bridge-task", (e) => {
+      const { taskId, url } = e.payload;
+      setTasks((prev) => {
+        if (prev.some((t) => t.id === taskId)) return prev;
+        return [
+          ...prev,
+          { id: taskId, url, name: nameFromUrl(url), progress: null },
+        ];
+      });
+      invoke<TaskProgress>("query_progress", { taskId })
+        .then((snap) =>
+          setTasks((prev) =>
+            prev.map((t) => (t.id === taskId ? { ...t, progress: snap } : t)),
+          ),
+        )
+        .catch(() => {});
+    });
+    return () => {
+      p.then((unlisten) => unlisten());
+    };
+  }, []);
+
   // Load persisted engine-side settings (global limit / default proxy / tool paths).
   useEffect(() => {
     invoke<AppConfigDto>("get_app_config")
@@ -366,6 +398,8 @@ function App() {
         setSetProxy(c.defaultProxy ?? "");
         setSetYtDlp(c.mediaYtDlpPath ?? "");
         setSetFfmpeg(c.mediaFfmpegPath ?? "");
+        setSetBridge(c.bridgeEnabled);
+        setSetBridgePort(String(c.bridgePort || 17610));
       })
       .catch(() => {});
   }, []);
@@ -495,6 +529,10 @@ function App() {
         defaultProxy: setProxy.trim() ? setProxy.trim() : null,
         mediaYtDlpPath: setYtDlp.trim() ? setYtDlp.trim() : null,
         mediaFfmpegPath: setFfmpeg.trim() ? setFfmpeg.trim() : null,
+        bridgeEnabled: setBridge,
+        bridgePort: Number.isFinite(Number(setBridgePort)) && Number(setBridgePort) > 0
+          ? Math.floor(Number(setBridgePort))
+          : 0,
       };
       await invoke<AppConfigDto>("set_app_config", { config: stored });
       localStorage.setItem(
@@ -728,6 +766,28 @@ function App() {
               placeholder="C:\…\bin\ffmpeg.exe"
               value={setFfmpeg}
               onChange={(e) => setSetFfmpeg(e.target.value)}
+            />
+          </label>
+          <p className="settings-heading">浏览器桥（扩展接管下载）</p>
+          <label className="field checkbox">
+            <input
+              data-testid="set-bridge"
+              type="checkbox"
+              checked={setBridge}
+              onChange={(e) => setSetBridge(e.target.checked)}
+            />
+            <span>启用本地桥服务（127.0.0.1，供浏览器扩展接管下载）</span>
+          </label>
+          <label className="field">
+            <span>桥端口（默认 17610；被占用时自动递增重试）</span>
+            <input
+              data-testid="set-bridge-port"
+              className="input"
+              type="number"
+              min={0}
+              max={65535}
+              value={setBridgePort}
+              onChange={(e) => setSetBridgePort(e.target.value)}
             />
           </label>
           <div className="settings-actions">

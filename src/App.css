@@ -69,6 +69,23 @@ body {
   font-size: 13px;
 }
 
+.settings .field.checkbox {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings .field.checkbox input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent, #4f8cff);
+}
+
+.settings .field.checkbox span {
+  color: var(--text, inherit);
+  font-size: 13px;
+}
+
 .settings-actions {
   display: flex;
   align-items: center;

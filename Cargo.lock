@@ -2750,7 +2750,10 @@ dependencies = [
 name = "polyfetch"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "engine",
+ "rand",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",

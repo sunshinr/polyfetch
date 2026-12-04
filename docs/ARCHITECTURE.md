@@ -170,12 +170,20 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 | `resume_task` | `task_id: String` | `()` | 恢复任务：persist 读回进度账本，校验资源一致性（probe 复查）后继续调度；闸门已满时任务回到 `Waiting` 排队。 |
 | `query_progress` | `task_id: String` | `TaskProgress`（总长、已完成、速度、chunk 明细、状态，状态含 `waiting`） | 进度查询；进度帧同时经 `task-progress` event 推送（本命令兜底）。 |
 | `cancel_task` | `task_id: String` | `()` | 取消并清理：停止 worker、删除未完成临时文件与持久化状态；取消 Waiting 任务仅出队。 |
-| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy}` | 读取应用设置。 |
-| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理，**对新任务生效**；全局限速对运行中任务也立即生效）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；选型理由：三项均须在 Rust 引擎侧生效，localStorage 拿不到启动时机——纯前端偏好「默认线程数」则存 localStorage）。 |
+| `parse_video` | `url: String` | `VideoInfo`（snake_case，字段与 yt-dlp JSON 原样一致） | 视频页解析：按配置解析 yt-dlp 路径（`mediaYtDlpPath`，空=`PATH`→WinGet 自动发现）→ `media::parse_video`（`yt-dlp -J`，120 s 超时）。失败透传 `ToolMissing` / `Unrecoverable` 字符串。 |
+| `download_video` | `url: String`, `save_dir: String`, `options?: TaskOptions`, `video_format_id?: String`, `audio_format_id?: String`, `keep_temp?: bool` | `VideoTask`（camelCase：`id/title/webpageUrl/videoTrackId/audioTrackId/tempDir/outputPath/keepTemp/status`） | 启动视频下载（内部重新 parse → 按格式 id 选轨，`None`=best → 双轨 `create_task` → 后台编排合并）。返回后实时状态走 `video-progress` 事件与 `query_video_status`。 |
+| `cancel_video` | `video_task_id: String` | `()` | 取消视频任务（任意阶段，幂等；终态 no-op）：取消双轨、杀 yt-dlp/ffmpeg 子进程、清临时目录与半成品。 |
+| `query_video_status` | `video_task_id: String` | `VideoTaskStatus`（serde snake_case：`"parsing"` \| `{"downloading_tracks":{video,audio}}` \| `"merging"` \| `{"completed":{path}}` \| `{"failed":msg}` \| `"cancelled"`） | 视频任务状态机快照（兜底 / 首帧填充）。 |
+| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy, mediaYtDlpPath, mediaFfmpegPath}` | 读取应用设置（工具路径为可选字符串，`null`=自动发现）。 |
+| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理 / **yt-dlp、ffmpeg 路径**）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；纯前端偏好「默认线程数」存 localStorage）。**工具路径校验**：填了但路径不存在 → 保存即报错（不静默回退）；空=自动发现（`PATH` → WinGet 标准落点）。 |
+
+事件转发：setup 内两个常驻循环 —— `subscribe()` → `task-progress`（既有），`subscribe_video()` → `video-progress`（camelCase `VideoProgress{videoTaskId,title,status,videoTrackId?,audioTrackId?}`）；Lagged 优雅跳过，模式一致。
 
 已实现：`app_version` → `"PolyFetch 0.1.0 (engine 0.1.0)"`，用于验证 前端 → src-tauri → engine 的 IPC/依赖链路。
 
-前端（`src/App.tsx`）状态徽标映射含 `waiting → 排队中`；任务卡对 Waiting 任务只提供「取消」；设置面板（可折叠，`data-testid=settings-*`）提供默认线程数（1-64，localStorage）、全局限速（MB/s，0=不限）、代理地址（空=直连），保存后提示「已保存，对新任务生效」。
+前端（`src/App.tsx`）为顶部页签布局（`tab-download`「普通下载」/ `tab-video`「视频解析」，普通下载为默认页签、行为不变）；状态徽标映射含 `waiting → 排队中`；任务卡对 Waiting 任务只提供「取消」；设置面板（可折叠，`data-testid=settings-*`）提供默认线程数（1-64，localStorage）、全局限速（MB/s，0=不限）、代理地址（空=直连）与**「工具路径（高级）」**（`set-ytdlp` / `set-ffmpeg`，空=自动发现，保存走 `set_app_config` 且校验路径存在性），保存后提示「已保存，对新任务生效（工具路径对下次解析/下载生效）」。
+
+**视频解析页签**（`data-testid=video-*`）：URL + 保存目录 + 「解析」按钮（loading 态 `video-parsing`）→ 结果头部（标题/时长/站点）+ 两组单选格式列表（视频轨按高度降序前 20：清晰度/编码/扩展名/大小；音频轨按 tbr 降序前 20；默认勾选 best，`video-format-video-i` / `video-format-audio-i`）+「开始下载」→ `download_video`。**视频任务面板**（`video-row` / `video-status`）：状态徽标 解析中 / 下载轨道(视频 xx%·音频 xx%) / 合并中 / 已完成 / 失败 / 已取消——双轨字节进度复用既有 `task-progress` 通道（按 `videoTrackId`/`audioTrackId` 挂载，合并中与终态不再消费轨道帧），行内 `data-history` 记录完整 wire 状态时间线；完成态显示输出文件名（`video-output`）；非终态提供取消（`btn-cancel-video`）；`ToolMissing` 错误显示为「未找到 yt-dlp，请在设置中指定路径或安装」。
 
 ## 4. 构建命令备忘（Windows / 本机特有约束）
 
@@ -218,3 +226,18 @@ pnpm tauri build     # 产物打包
 | `$env:CARGO_TARGET_DIR='C:\ct'; cargo test -p engine --test media_pipeline -- --ignored --nocapture` | exit 0（B 站 BV1GJ411x7h7 真实解析：15 formats / 1080p best video / m4a best audio，见 §2.3） |
 
 GUI E2E 与 `pnpm tauri dev` 未在本轮重跑（前端与 IPC 归下一棒；engine 侧改动经 98 项 Rust 测试覆盖）。
+
+### GUI 集成迭代（本会话：视频解析页签 + IPC + E2E）
+
+| 命令 | 结果 |
+|---|---|
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo check --workspace --all-targets` | exit 0 |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo test --workspace` | exit 0（**101 项全绿 + 1 项 `#[ignore]`**：engine 98 + src-tauri 7（新增 3 项 AppConfig 媒体路径 wire/校验/映射测试）） |
+| `pnpm build`（tsc && vite build） | exit 0 |
+| `node .e2e/e2e_media.mjs` | exit 0（**GUI 媒体 E2E 38/38 全绿**，见下） |
+| `node .e2e/e2e_drive.mjs` | exit 0（旧版回归 27/27 全绿） |
+| `node .e2e/e2e_v2.mjs` | exit 0（回归 28/28 全绿） |
+
+**e2e_media.mjs（CDP，全链真实）**：fake yt-dlp .cmd（fixture：720p/360p 视频 + audio 音频，`http_headers` 带 UA，url 指向本地服务器）+ range-server 扩展（`preloaded` 预载真实 lavfi 生成媒体：h264/mp4 ≈9.3 MiB + aac/m4a ≈1.4 MiB，端点级 100 ms/64 KiB 慢速节流，数据落盘供 sha256）+ **真 ffmpeg 8.1.1 合并**。断言覆盖：设置面板工具路径保存（含提示文案）→ 解析 loading 态 → 标题/时长(1:01)/站点渲染 → 双组格式列表（数量 2/1、高度降序、best 默认勾选、点击单选）→ 下载状态时间线 `parsing>downloading_tracks>merging>completed`（行内 `data-history` 与实时采样双口径，含「下载轨道(视频 xx%·音频 xx%)」双轨百分比）→ 完成输出文件名（清洗后 `E2E Media _Clip_.mp4`）→ **真 ffprobe 校验恰好 1 video(h264) + 1 audio(aac) 流** → 第二任务在 downloading_tracks 中点取消 → `cancelled` + 终态隐藏取消按钮 + 首任务不受影响。清理：杀进程树、删产物/fixture/配置文件/WebView2 profile。
+
+**回归注意**：WebView2 profile 持久化 localStorage（`pf-default-connections`），强杀进程会丢最近写入——e2e_media 收尾已删除 profile；v2 的 CDP onmessage 增加了 teardown 帧防御（断言语义未变）。

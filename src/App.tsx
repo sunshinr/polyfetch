@@ -29,6 +29,8 @@ interface AppConfigDto {
   maxConcurrentTasks: number;
   globalSpeedLimitBps: number | null;
   defaultProxy: string | null;
+  mediaYtDlpPath: string | null;
+  mediaFfmpegPath: string | null;
 }
 
 /** Mirrors engine TaskOptions (camelCase serde wire format). */
@@ -36,6 +38,76 @@ interface TaskOptionsDto {
   maxConnections?: number;
   speedLimitBps?: number | null;
   proxy?: string | null;
+}
+
+/* ---------- media pipeline DTOs (engine/src/media.rs serde wire formats) ----------
+ * VideoInfo / VideoFormat mirror the yt-dlp JSON keys verbatim (snake_case,
+ * e.g. format_id / webpage_url); VideoProgress / VideoTask are camelCase. */
+
+interface VideoFormatDto {
+  format_id: string;
+  url: string;
+  ext: string;
+  vcodec: string | null;
+  acodec: string | null;
+  height: number | null;
+  width: number | null;
+  filesize: number | null;
+  filesize_approx: number | null;
+  tbr: number | null;
+  protocol: string;
+  http_headers: Record<string, string>;
+}
+
+interface VideoInfoDto {
+  extractor: string;
+  title: string;
+  webpage_url: string;
+  duration: number | null;
+  formats: VideoFormatDto[];
+}
+
+/** Serde snake_case wire of engine VideoTaskStatus. */
+type VideoTaskStatusDto =
+  | "parsing"
+  | "merging"
+  | "cancelled"
+  | { downloading_tracks: { video: TaskStatus; audio: TaskStatus } }
+  | { completed: { path: string } }
+  | { failed: string };
+
+interface VideoProgressDto {
+  videoTaskId: string;
+  title: string;
+  status: VideoTaskStatusDto;
+  videoTrackId: string | null;
+  audioTrackId: string | null;
+}
+
+interface VideoTaskDto {
+  id: string;
+  title: string;
+  webpage_url: string;
+  videoTrackId: string;
+  audioTrackId: string;
+  tempDir: string;
+  outputPath: string;
+  keepTemp: boolean;
+  status: VideoTaskStatusDto;
+}
+
+interface VideoTaskRow {
+  /** null while the download_video invoke is still in flight (optimistic row). */
+  id: string | null;
+  title: string;
+  status: VideoTaskStatusDto;
+  videoTrackId: string | null;
+  audioTrackId: string | null;
+  vprog: TaskProgress | null;
+  aprog: TaskProgress | null;
+  /** Distinct status keys observed for this row, in order. */
+  history: string[];
+  pending: boolean;
 }
 
 interface TaskRow {
@@ -83,6 +155,14 @@ function fmtSpeed(bps: number): string {
   return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
+function fmtDuration(d: number | null | undefined): string {
+  if (d === null || d === undefined || !Number.isFinite(d) || d <= 0) return "—";
+  const total = Math.round(d);
+  const m = Math.floor(total / 60);
+  const r = total % 60;
+  return m > 0 ? `${m}:${String(r).padStart(2, "0")}` : `${r}s`;
+}
+
 function nameFromUrl(url: string): string {
   try {
     const u = new URL(url);
@@ -92,6 +172,11 @@ function nameFromUrl(url: string): string {
     /* not a valid absolute URL yet */
   }
   return url;
+}
+
+function outputFileName(p: string): string {
+  const segs = p.split(/[\\/]/).filter(Boolean);
+  return segs.length ? segs[segs.length - 1] : p;
 }
 
 function clampConnections(value: number): number {
@@ -104,9 +189,130 @@ function defaultConnections(): number {
   return clampConnections(raw ? Number(raw) : 8);
 }
 
+/* ---------- video status helpers (serde wire alignment) ---------- */
+
+function videoStatusKey(s: VideoTaskStatusDto): string {
+  if (typeof s === "string") return s;
+  if ("downloading_tracks" in s) return "downloading_tracks";
+  if ("completed" in s) return "completed";
+  return "failed";
+}
+
+const VIDEO_STATUS_LABELS: Record<string, string> = {
+  parsing: "解析中",
+  downloading_tracks: "下载轨道",
+  merging: "合并中",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+function isVideoTerminal(s: VideoTaskStatusDto): boolean {
+  const k = videoStatusKey(s);
+  return k === "completed" || k === "failed" || k === "cancelled";
+}
+
+/** Track progress percentage (0-100) or null when unknown. */
+function trackPct(p: TaskProgress | null | undefined): number | null {
+  if (!p || p.total === null || p.total === undefined || p.total <= 0) return null;
+  return Math.min(100, Math.floor((p.downloaded / p.total) * 100));
+}
+
+/** Badge text of one video task (双轨进度按百分比内联展示). */
+function videoStatusLabel(
+  s: VideoTaskStatusDto,
+  vprog: TaskProgress | null,
+  aprog: TaskProgress | null,
+): string {
+  const k = videoStatusKey(s);
+  if (k === "downloading_tracks") {
+    const vp = trackPct(vprog);
+    const ap = trackPct(aprog);
+    return `下载轨道(视频 ${vp === null ? "--" : vp}%·音频 ${ap === null ? "--" : ap}%)`;
+  }
+  return VIDEO_STATUS_LABELS[k] ?? k;
+}
+
+/* ---------- format selection helpers (mirror engine ordering) ---------- */
+
+function isHttpFormat(f: VideoFormatDto): boolean {
+  return f.url.startsWith("http");
+}
+
+function hasVideoTrack(f: VideoFormatDto): boolean {
+  return !!f.vcodec && f.vcodec !== "none";
+}
+
+function hasAudioTrack(f: VideoFormatDto): boolean {
+  return !!f.acodec && f.acodec !== "none";
+}
+
+function fmtSize(f: VideoFormatDto): number | null {
+  return f.filesize ?? f.filesize_approx ?? null;
+}
+
+/** best_video() order: height ↓ → tbr ↓ → size ↓. */
+function cmpVideo(a: VideoFormatDto, b: VideoFormatDto): number {
+  const h = (b.height ?? 0) - (a.height ?? 0);
+  if (h !== 0) return h;
+  const t = Math.floor(b.tbr ?? 0) - Math.floor(a.tbr ?? 0);
+  if (t !== 0) return t;
+  return (fmtSize(b) ?? 0) - (fmtSize(a) ?? 0);
+}
+
+function bestVideoId(info: VideoInfoDto): string | null {
+  const pool = info.formats.filter((f) => hasVideoTrack(f) && isHttpFormat(f));
+  if (!pool.length) return null;
+  // cmpVideo(a, b) < 0 means a ranks before (is better than) b.
+  return pool.reduce((best, f) => (cmpVideo(f, best) < 0 ? f : best)).format_id;
+}
+
+/** best_audio() order: tbr ↓ → size ↓. */
+function bestAudioId(info: VideoInfoDto): string | null {
+  const pool = info.formats.filter((f) => hasAudioTrack(f) && isHttpFormat(f));
+  if (!pool.length) return null;
+  return pool.reduce((best, f) => {
+    const t = Math.floor(best.tbr ?? 0) - Math.floor(f.tbr ?? 0);
+    if (t !== 0) return t > 0 ? best : f;
+    return (fmtSize(best) ?? 0) >= (fmtSize(f) ?? 0) ? best : f;
+  }).format_id;
+}
+
+/** Map engine ToolMissing errors to a friendly Chinese hint. */
+function toolMissingMessage(raw: string): string {
+  if (/required tool not found|ToolMissing/i.test(raw)) {
+    if (/ffmpeg/i.test(raw)) return "未找到 ffmpeg，请在设置中指定路径或安装";
+    return "未找到 yt-dlp，请在设置中指定路径或安装";
+  }
+  return raw;
+}
+
+function formatLabel(f: VideoFormatDto, kind: "video" | "audio"): string {
+  const size = fmtSize(f);
+  if (kind === "video") {
+    return [
+      f.height !== null ? `${f.height}p` : "清晰度未知",
+      f.vcodec ?? "",
+      `.${f.ext}`,
+      size !== null ? fmtBytes(size) : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  return [
+    f.acodec ?? "",
+    `.${f.ext}`,
+    f.tbr !== null ? `${Math.floor(f.tbr)}kbps` : "",
+    size !== null ? fmtBytes(size) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 /* ---------- App ---------- */
 
 function App() {
+  const [activeTab, setActiveTab] = useState<"download" | "video">("download");
   const [url, setUrl] = useState("");
   const [version, setVersion] = useState("");
   const [saveDir, setSaveDir] = useState(
@@ -121,12 +327,24 @@ function App() {
   );
   const [setSpeed, setSetSpeed] = useState("0");
   const [setProxy, setSetProxy] = useState("");
+  const [setYtDlp, setSetYtDlp] = useState("");
+  const [setFfmpeg, setSetFfmpeg] = useState("");
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
   // Engine-side concurrency value returned by get_app_config (kept and sent
   // back unchanged on save; the UI does not expose it).
   const engineMaxTasks = useRef<number>(3);
   const tasksRef = useRef<TaskRow[]>([]);
   tasksRef.current = tasks;
+
+  /* ----- video tab state ----- */
+  const [vUrl, setVUrl] = useState("");
+  const [vParsing, setVParsing] = useState(false);
+  const [vInfo, setVInfo] = useState<VideoInfoDto | null>(null);
+  const [vError, setVError] = useState<string | null>(null);
+  const [selVideo, setSelVideo] = useState<string | null>(null);
+  const [selAudio, setSelAudio] = useState<string | null>(null);
+  const [vBusy, setVBusy] = useState(false);
+  const [videoTasks, setVideoTasks] = useState<VideoTaskRow[]>([]);
 
   // Dependency-chain proof: frontend -> Rust -> engine (IPC round trip).
   useEffect(() => {
@@ -135,7 +353,7 @@ function App() {
       .catch(() => {});
   }, []);
 
-  // Load persisted engine-side settings (global limit / default proxy).
+  // Load persisted engine-side settings (global limit / default proxy / tool paths).
   useEffect(() => {
     invoke<AppConfigDto>("get_app_config")
       .then((c) => {
@@ -146,6 +364,8 @@ function App() {
             : "0",
         );
         setSetProxy(c.defaultProxy ?? "");
+        setSetYtDlp(c.mediaYtDlpPath ?? "");
+        setSetFfmpeg(c.mediaFfmpegPath ?? "");
       })
       .catch(() => {});
   }, []);
@@ -158,6 +378,63 @@ function App() {
         prev.map((t) =>
           t.id === frame.task_id ? { ...t, progress: frame } : t,
         ),
+      );
+    });
+    return () => {
+      p.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  // Video task status stream: frames drive the video task panel badges.
+  useEffect(() => {
+    const p = listen<VideoProgressDto>("video-progress", (e) => {
+      const f = e.payload;
+      setVideoTasks((prev) =>
+        prev.map((t) => {
+          if (t.id !== f.videoTaskId) return t;
+          const k = videoStatusKey(f.status);
+          const history = t.history.includes(k)
+            ? t.history
+            : [...t.history, k];
+          return {
+            ...t,
+            title: f.title || t.title,
+            status: f.status,
+            videoTrackId: f.videoTrackId ?? t.videoTrackId,
+            audioTrackId: f.audioTrackId ?? t.audioTrackId,
+            history,
+          };
+        }),
+      );
+    });
+    return () => {
+      p.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  // Dual-track byte progress: track ids arrive on video frames, the byte
+  // progress rides the existing task-progress channel. Merging / terminal
+  // rows stop consuming track frames (the tracks are finished by then).
+  useEffect(() => {
+    const p = listen<TaskProgress>("task-progress", (e) => {
+      const frame = e.payload;
+      setVideoTasks((prev) =>
+        prev.map((t) => {
+          if (
+            t.pending ||
+            isVideoTerminal(t.status) ||
+            videoStatusKey(t.status) === "merging"
+          ) {
+            return t;
+          }
+          if (t.videoTrackId && frame.task_id === t.videoTrackId) {
+            return { ...t, vprog: frame };
+          }
+          if (t.audioTrackId && frame.task_id === t.audioTrackId) {
+            return { ...t, aprog: frame };
+          }
+          return t;
+        }),
       );
     });
     return () => {
@@ -216,13 +493,15 @@ function App() {
             ? Math.round(speed * MIB)
             : null,
         defaultProxy: setProxy.trim() ? setProxy.trim() : null,
+        mediaYtDlpPath: setYtDlp.trim() ? setYtDlp.trim() : null,
+        mediaFfmpegPath: setFfmpeg.trim() ? setFfmpeg.trim() : null,
       };
       await invoke<AppConfigDto>("set_app_config", { config: stored });
       localStorage.setItem(
         DEFAULT_CONNECTIONS_KEY,
         String(clampConnections(Number(setConn))),
       );
-      setSettingsMsg("已保存，对新任务生效");
+      setSettingsMsg("已保存，对新任务生效（工具路径对下次解析/下载生效）");
     } catch (e) {
       setError(`设置保存失败: ${String(e)}`);
     }
@@ -236,7 +515,140 @@ function App() {
       .finally(() => setBusy((b) => b.filter((x) => x !== id)));
   }
 
+  /* ----- video tab handlers ----- */
+
+  async function handleVideoParse() {
+    setVError(null);
+    setVParsing(true);
+    setVInfo(null);
+    setSelVideo(null);
+    setSelAudio(null);
+    try {
+      const info = await invoke<VideoInfoDto>("parse_video", {
+        url: vUrl.trim(),
+      });
+      setVInfo(info);
+      setSelVideo(bestVideoId(info));
+      setSelAudio(bestAudioId(info));
+    } catch (e) {
+      setVError(toolMissingMessage(String(e)));
+    } finally {
+      setVParsing(false);
+    }
+  }
+
+  async function handleVideoStart() {
+    if (!vInfo || !saveDir.trim() || vBusy) return;
+    setVError(null);
+    setVBusy(true);
+    // Optimistic row: the engine re-parses inside download_video, so the
+    // row shows 解析中 until the invoke returns the real video task.
+    setVideoTasks((prev) => [
+      ...prev,
+      {
+        id: null,
+        title: vInfo.title,
+        status: "parsing",
+        videoTrackId: null,
+        audioTrackId: null,
+        vprog: null,
+        aprog: null,
+        history: ["parsing"],
+        pending: true,
+      },
+    ]);
+    try {
+      const options: TaskOptionsDto = {
+        maxConnections: clampConnections(Number(setConn)),
+      };
+      const task = await invoke<VideoTaskDto>("download_video", {
+        url: vUrl.trim(),
+        saveDir: saveDir.trim(),
+        options,
+        videoFormatId: selVideo,
+        audioFormatId: selAudio,
+        keepTemp: false,
+      });
+      const k = videoStatusKey(task.status);
+      setVideoTasks((prev) =>
+        prev.map((t) =>
+          t.pending
+            ? {
+                id: task.id,
+                title: task.title || t.title,
+                status: task.status,
+                videoTrackId: task.videoTrackId,
+                audioTrackId: task.audioTrackId,
+                vprog: null,
+                aprog: null,
+                history: t.history.includes(k)
+                  ? t.history
+                  : [...t.history, k],
+                pending: false,
+              }
+            : t,
+        ),
+      );
+      // Initial track fill (mirrors the plain-task initial fill).
+      for (const tid of [task.videoTrackId, task.audioTrackId]) {
+        invoke<TaskProgress>("query_progress", { taskId: tid })
+          .then((snap) => {
+            setVideoTasks((prev) =>
+              prev.map((t) => {
+                if (
+                  t.id !== task.id ||
+                  t.pending ||
+                  isVideoTerminal(t.status) ||
+                  videoStatusKey(t.status) === "merging"
+                ) {
+                  return t;
+                }
+                return tid === task.videoTrackId
+                  ? { ...t, vprog: snap }
+                  : { ...t, aprog: snap };
+              }),
+            );
+          })
+          .catch(() => {});
+      }
+    } catch (e) {
+      setVideoTasks((prev) => prev.filter((t) => !t.pending));
+      setVError(toolMissingMessage(String(e)));
+    } finally {
+      setVBusy(false);
+    }
+  }
+
+  function runVideoCancel(id: string) {
+    setVError(null);
+    invoke<void>("cancel_video", { videoTaskId: id }).catch((e) =>
+      setVError(`cancel_video: ${String(e)}`),
+    );
+  }
+
   const canStart = /^https?:\/\//i.test(url.trim()) && saveDir.trim().length > 0;
+  const canParse = /^https?:\/\//i.test(vUrl.trim()) && !vParsing;
+  const canVideoStart =
+    !!vInfo && saveDir.trim().length > 0 && !vBusy && !vParsing;
+
+  // Format pools: engine filter (has track + direct http url), video sorted
+  // by height descending, capped at 20 entries per group.
+  const videoFormats = (
+    vInfo
+      ? vInfo.formats.filter((f) => hasVideoTrack(f) && isHttpFormat(f))
+      : []
+  )
+    .slice()
+    .sort((a, b) => cmpVideo(a, b))
+    .slice(0, 20);
+  const audioFormats = (
+    vInfo
+      ? vInfo.formats.filter((f) => hasAudioTrack(f) && isHttpFormat(f))
+      : []
+  )
+    .slice()
+    .sort((a, b) => Math.floor(b.tbr ?? 0) - Math.floor(a.tbr ?? 0))
+    .slice(0, 20);
 
   return (
     <main className="container">
@@ -295,6 +707,29 @@ function App() {
               onChange={(e) => setSetProxy(e.target.value)}
             />
           </label>
+          <p className="settings-heading">工具路径（高级）</p>
+          <label className="field">
+            <span>yt-dlp 路径（空=自动发现）</span>
+            <input
+              data-testid="set-ytdlp"
+              className="input"
+              type="text"
+              placeholder="C:\…\yt-dlp.exe"
+              value={setYtDlp}
+              onChange={(e) => setSetYtDlp(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>ffmpeg 路径（空=自动发现）</span>
+            <input
+              data-testid="set-ffmpeg"
+              className="input"
+              type="text"
+              placeholder="C:\…\bin\ffmpeg.exe"
+              value={setFfmpeg}
+              onChange={(e) => setSetFfmpeg(e.target.value)}
+            />
+          </label>
           <div className="settings-actions">
             <button
               data-testid="btn-save-settings"
@@ -312,63 +747,219 @@ function App() {
         </section>
       )}
 
-      <section className="new-task">
-        <input
-          data-testid="url-input"
-          className="input url"
-          placeholder="下载链接（http/https）"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-        />
-        <div className="dir-row">
-          <input
-            data-testid="dir-input"
-            className="input dir"
-            placeholder="保存目录"
-            value={saveDir}
-            onChange={(e) => setSaveDir(e.target.value)}
-          />
-          <button data-testid="btn-pick-dir" className="btn" onClick={pickDir}>
-            选择目录
-          </button>
-        </div>
+      <nav className="tabs" data-testid="mode-tabs">
         <button
-          data-testid="btn-start"
-          className="btn primary"
-          disabled={!canStart}
-          onClick={handleStart}
+          data-testid="tab-download"
+          className={activeTab === "download" ? "tab active" : "tab"}
+          onClick={() => setActiveTab("download")}
         >
-          开始下载
+          普通下载
         </button>
-        {error && (
-          <p className="error" data-testid="error-line">
-            {error}
-          </p>
-        )}
-      </section>
+        <button
+          data-testid="tab-video"
+          className={activeTab === "video" ? "tab active" : "tab"}
+          onClick={() => setActiveTab("video")}
+        >
+          视频解析
+        </button>
+      </nav>
 
-      <section className="task-list" data-testid="task-list">
-        {tasks.length === 0 ? (
-          <p className="empty">暂无任务，输入链接开始下载。</p>
-        ) : (
-          tasks.map((t, i) => (
-            <TaskCard
-              key={t.id}
-              index={i}
-              task={t}
-              busy={busy.includes(t.id)}
-              onPause={() => runOp("pause_task", t.id)}
-              onResume={() => runOp("resume_task", t.id)}
-              onCancel={() => runOp("cancel_task", t.id)}
+      {activeTab === "download" && (
+        <>
+          <section className="new-task">
+            <input
+              data-testid="url-input"
+              className="input url"
+              placeholder="下载链接（http/https）"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
             />
-          ))
-        )}
-      </section>
+            <div className="dir-row">
+              <input
+                data-testid="dir-input"
+                className="input dir"
+                placeholder="保存目录"
+                value={saveDir}
+                onChange={(e) => setSaveDir(e.target.value)}
+              />
+              <button data-testid="btn-pick-dir" className="btn" onClick={pickDir}>
+                选择目录
+              </button>
+            </div>
+            <button
+              data-testid="btn-start"
+              className="btn primary"
+              disabled={!canStart}
+              onClick={handleStart}
+            >
+              开始下载
+            </button>
+            {error && (
+              <p className="error" data-testid="error-line">
+                {error}
+              </p>
+            )}
+          </section>
+
+          <section className="task-list" data-testid="task-list">
+            {tasks.length === 0 ? (
+              <p className="empty">暂无任务，输入链接开始下载。</p>
+            ) : (
+              tasks.map((t, i) => (
+                <TaskCard
+                  key={t.id}
+                  index={i}
+                  task={t}
+                  busy={busy.includes(t.id)}
+                  onPause={() => runOp("pause_task", t.id)}
+                  onResume={() => runOp("resume_task", t.id)}
+                  onCancel={() => runOp("cancel_task", t.id)}
+                />
+              ))
+            )}
+          </section>
+        </>
+      )}
+
+      {activeTab === "video" && (
+        <>
+          <section className="new-task" data-testid="video-panel">
+            <input
+              data-testid="video-url-input"
+              className="input url"
+              placeholder="视频页面链接（http/https）"
+              value={vUrl}
+              onChange={(e) => setVUrl(e.target.value)}
+            />
+            <div className="dir-row">
+              <input
+                data-testid="video-dir-input"
+                className="input dir"
+                placeholder="保存目录"
+                value={saveDir}
+                onChange={(e) => setSaveDir(e.target.value)}
+              />
+              <button
+                data-testid="video-pick-dir"
+                className="btn"
+                onClick={pickDir}
+              >
+                选择目录
+              </button>
+            </div>
+            <button
+              data-testid="video-parse-btn"
+              className="btn primary"
+              disabled={!canParse}
+              onClick={handleVideoParse}
+            >
+              {vParsing ? "解析中…" : "解析"}
+            </button>
+            {vParsing && (
+              <p className="parsing-hint" data-testid="video-parsing">
+                正在调用 yt-dlp 解析视频信息…
+              </p>
+            )}
+            {vError && (
+              <p className="error" data-testid="video-error">
+                {vError}
+              </p>
+            )}
+            {vInfo && (
+              <div className="video-result" data-testid="video-info">
+                <div className="video-head">
+                  <span className="video-title" data-testid="video-title">
+                    {vInfo.title}
+                  </span>
+                  <span className="video-sub">
+                    <span data-testid="video-duration">
+                      时长 {fmtDuration(vInfo.duration)}
+                    </span>
+                    <span data-testid="video-site">
+                      站点 {vInfo.extractor || vInfo.webpage_url}
+                    </span>
+                  </span>
+                </div>
+
+                <div className="fmt-group">
+                  <p className="fmt-title">视频轨（单选，默认最高清晰度）</p>
+                  {videoFormats.length === 0 && (
+                    <p className="parsing-hint">没有可下载的视频轨</p>
+                  )}
+                  {videoFormats.map((f, i) => (
+                    <div
+                      key={f.format_id}
+                      data-testid={`video-format-video-${i}`}
+                      data-fid={f.format_id}
+                      data-height={f.height ?? ""}
+                      data-selected={selVideo === f.format_id ? "1" : "0"}
+                      className={
+                        selVideo === f.format_id
+                          ? "fmt-row selected"
+                          : "fmt-row"
+                      }
+                      onClick={() => setSelVideo(f.format_id)}
+                    >
+                      {formatLabel(f, "video")}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="fmt-group">
+                  <p className="fmt-title">音频轨（单选，默认最高音质）</p>
+                  {audioFormats.length === 0 && (
+                    <p className="parsing-hint">没有可下载的音频轨</p>
+                  )}
+                  {audioFormats.map((f, i) => (
+                    <div
+                      key={f.format_id}
+                      data-testid={`video-format-audio-${i}`}
+                      data-fid={f.format_id}
+                      data-selected={selAudio === f.format_id ? "1" : "0"}
+                      className={
+                        selAudio === f.format_id
+                          ? "fmt-row selected"
+                          : "fmt-row"
+                      }
+                      onClick={() => setSelAudio(f.format_id)}
+                    >
+                      {formatLabel(f, "audio")}
+                    </div>
+                  ))}
+                </div>
+
+                <button
+                  data-testid="video-start-btn"
+                  className="btn primary"
+                  disabled={!canVideoStart}
+                  onClick={handleVideoStart}
+                >
+                  开始下载
+                </button>
+              </div>
+            )}
+          </section>
+
+          <section className="task-list" data-testid="video-task-list">
+            {videoTasks.length === 0 ? (
+              <p className="empty">暂无视频任务，解析后点击开始下载。</p>
+            ) : (
+              videoTasks.map((t, i) => (
+                <VideoTaskCard
+                  key={t.pending ? `pending-${i}` : (t.id ?? `row-${i}`)}
+                  row={t}
+                  onCancel={() => t.id && runVideoCancel(t.id)}
+                />
+              ))
+            )}
+          </section>
+        </>
+      )}
     </main>
   );
 }
 
-/* ---------- one task card ---------- */
+/* ---------- one task card (plain download tab) ---------- */
 
 function TaskCard(props: {
   index: number;
@@ -468,6 +1059,76 @@ function TaskCard(props: {
           </span>
         )}
       </div>
+    </div>
+  );
+}
+
+/* ---------- one video task card ---------- */
+
+function VideoTaskCard(props: {
+  row: VideoTaskRow;
+  onCancel: () => void;
+}) {
+  const { row } = props;
+  const key = videoStatusKey(row.status);
+  const terminal = isVideoTerminal(row.status);
+  const merging = key === "merging";
+  const completedPath =
+    typeof row.status === "object" && "completed" in row.status
+      ? row.status.completed.path
+      : null;
+  const failedMsg =
+    typeof row.status === "object" && "failed" in row.status
+      ? row.status.failed
+      : "";
+
+  return (
+    <div
+      className="task"
+      data-testid="video-row"
+      data-state={key}
+      data-history={row.history.join(">")}
+    >
+      <div className="task-head">
+        <span
+          className="task-name"
+          data-testid="video-row-title"
+          title={row.title}
+        >
+          {row.title}
+        </span>
+        <span
+          className={`badge badge-${key}`}
+          data-testid="video-status"
+          data-state={key}
+          title={failedMsg}
+        >
+          {videoStatusLabel(row.status, row.vprog, row.aprog)}
+        </span>
+      </div>
+
+      <div className="task-meta">
+        <span className="video-id" data-testid="video-task-id">
+          {row.pending ? "任务创建中…" : row.id}
+        </span>
+        {completedPath !== null && (
+          <span className="done-hint" data-testid="video-output">
+            输出文件 {outputFileName(completedPath)}
+          </span>
+        )}
+      </div>
+
+      {!terminal && !merging && (
+        <div className="task-actions">
+          <button
+            data-testid="btn-cancel-video"
+            className="btn small danger"
+            onClick={props.onCancel}
+          >
+            取消
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -5,9 +5,10 @@
 // Progress frames produced by the engine's broadcast channel are forwarded to
 // the webview as `task-progress` events.
 
+use engine::media::{VideoInfo, VideoTask, VideoTaskStatus};
 use engine::{EngineConfig, EngineHandle, TaskId, TaskOptions, TaskProgress};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -39,6 +40,13 @@ pub struct AppConfig {
     pub global_speed_limit_bps: Option<u64>,
     /// Default proxy for new tasks; `None`/"" = direct connection.
     pub default_proxy: Option<String>,
+    /// Explicit yt-dlp executable path for the media pipeline; `None`/"" =
+    /// auto-discover (`PATH` → standard WinGet locations). A configured path
+    /// that does not exist is rejected on save (no silent fallback).
+    pub media_yt_dlp_path: Option<String>,
+    /// Explicit ffmpeg executable path for the media pipeline. Same rules as
+    /// `media_yt_dlp_path`.
+    pub media_ffmpeg_path: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -47,6 +55,8 @@ impl Default for AppConfig {
             max_concurrent_tasks: 3,
             global_speed_limit_bps: None,
             default_proxy: None,
+            media_yt_dlp_path: None,
+            media_ffmpeg_path: None,
         }
     }
 }
@@ -62,6 +72,16 @@ impl AppConfig {
             Some(p) => self.default_proxy = Some(p.trim().to_string()),
             None => {}
         }
+        // Media tool paths: blank = auto-discover; otherwise trim. Existence
+        // is validated separately (validated()) so saving a broken path fails
+        // loudly instead of surfacing as ToolMissing at parse time.
+        for slot in [&mut self.media_yt_dlp_path, &mut self.media_ffmpeg_path] {
+            *slot = match slot.take() {
+                Some(p) if p.trim().is_empty() => None,
+                Some(p) => Some(p.trim().to_string()),
+                None => None,
+            };
+        }
         self
     }
 
@@ -76,6 +96,16 @@ impl AppConfig {
                 ));
             }
         }
+        for (label, p) in [
+            ("yt-dlp", &self.media_yt_dlp_path),
+            ("ffmpeg", &self.media_ffmpeg_path),
+        ] {
+            if let Some(p) = p {
+                if !Path::new(p).exists() {
+                    return Err(format!("{label} 路径不存在: {p}"));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -86,9 +116,8 @@ impl From<&AppConfig> for EngineConfig {
             global_speed_limit_bps: c.global_speed_limit_bps,
             max_concurrent_tasks: c.max_concurrent_tasks,
             default_proxy: c.default_proxy.clone(),
-            // Media-tool paths are engine-side configuration without an
-            // AppConfig mirror yet (engine defaults: None = PATH/WinGet).
-            ..Default::default()
+            media_yt_dlp_path: c.media_yt_dlp_path.as_ref().map(PathBuf::from),
+            media_ffmpeg_path: c.media_ffmpeg_path.as_ref().map(PathBuf::from),
         }
     }
 }
@@ -177,6 +206,71 @@ fn query_progress(state: State<'_, AppState>, task_id: String) -> Result<TaskPro
         .map_err(|e| e.to_string())
 }
 
+/// Parse a video page with yt-dlp (media pipeline, engine `media::parse_video`).
+/// The yt-dlp binary comes from the app config (`mediaYtDlpPath`, empty =
+/// auto-discover via `PATH`/WinGet). Runs `yt-dlp -J` (up to 120 s).
+#[tauri::command]
+async fn parse_video(state: State<'_, AppState>, url: String) -> Result<VideoInfo, String> {
+    let cfg = EngineConfig::from(&state.config.lock().unwrap().clone());
+    let tool = engine::media::find_yt_dlp_with(&cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    engine::media::parse_video(&tool.path, url.trim(), &[])
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Start a video download (parse → dual-track download → ffmpeg merge).
+/// Returns the video task handle immediately after parsing and both track
+/// tasks are created; live status flows through `video-progress` events and
+/// `query_video_status`. `videoFormatId`/`audioFormatId` = `None` selects the
+/// best pair. `options` is optional (`None`/`{}` = engine defaults).
+#[tauri::command]
+async fn download_video(
+    state: State<'_, AppState>,
+    url: String,
+    save_dir: String,
+    options: Option<TaskOptions>,
+    video_format_id: Option<String>,
+    audio_format_id: Option<String>,
+    keep_temp: Option<bool>,
+) -> Result<VideoTask, String> {
+    let req = engine::media::VideoRequest {
+        url: url.trim().to_string(),
+        save_dir: PathBuf::from(save_dir.trim()),
+        options: options.unwrap_or_default(),
+        video_format_id,
+        audio_format_id,
+        keep_temp: keep_temp.unwrap_or(false),
+        ..Default::default()
+    };
+    engine::media::download_video_with(&state.engine, req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Cancel a video task at any stage (idempotent; no-op on terminal tasks).
+#[tauri::command]
+fn cancel_video(state: State<'_, AppState>, video_task_id: String) -> Result<(), String> {
+    state
+        .engine
+        .cancel_video(&video_task_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Point-in-time snapshot of one video task's state machine position
+/// (fallback / initial fill for the UI; live updates come via events).
+#[tauri::command]
+fn query_video_status(
+    state: State<'_, AppState>,
+    video_task_id: String,
+) -> Result<VideoTaskStatus, String> {
+    state
+        .engine
+        .query_video_status(&video_task_id)
+        .map_err(|e| e.to_string())
+}
+
 /// Read the current application settings.
 #[tauri::command]
 fn get_app_config(state: State<'_, AppState>) -> AppConfig {
@@ -227,6 +321,28 @@ fn spawn_progress_forwarder(app: AppHandle, engine: Arc<EngineHandle>) {
     });
 }
 
+/// Forward every engine video frame (`subscribe_video`, media pipeline) to
+/// the webview as `video-progress`. Broadcast lag skips missed frames
+/// gracefully (same policy as the `task-progress` forwarder; the UI can
+/// always fall back to `query_video_status`).
+fn spawn_video_forwarder(app: AppHandle, engine: Arc<EngineHandle>) {
+    tauri::async_runtime::spawn(async move {
+        let mut rx = engine.subscribe_video();
+        loop {
+            match rx.recv().await {
+                Ok(frame) => {
+                    let _ = app.emit("video-progress", &frame);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    eprintln!("[polyfetch] video forwarder lagged, skipped {n} frame(s)");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -245,7 +361,8 @@ pub fn run() {
                 config: Mutex::new(config),
                 config_path,
             });
-            spawn_progress_forwarder(app.handle().clone(), engine);
+            spawn_progress_forwarder(app.handle().clone(), engine.clone());
+            spawn_video_forwarder(app.handle().clone(), engine);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -255,6 +372,10 @@ pub fn run() {
             resume_task,
             cancel_task,
             query_progress,
+            parse_video,
+            download_video,
+            cancel_video,
+            query_video_status,
             get_app_config,
             set_app_config
         ])
@@ -284,6 +405,7 @@ mod tests {
             max_concurrent_tasks: 0,
             global_speed_limit_bps: Some(0),
             default_proxy: Some("  ".into()),
+            ..Default::default()
         }
         .normalized();
         assert_eq!(cfg.max_concurrent_tasks, 1);
@@ -300,6 +422,7 @@ mod tests {
             max_concurrent_tasks: 999,
             global_speed_limit_bps: Some(1048576),
             default_proxy: Some(" socks5://127.0.0.1:1080 ".into()),
+            ..Default::default()
         }
         .normalized();
         assert_eq!(good.max_concurrent_tasks, 64);
@@ -331,9 +454,77 @@ mod tests {
             max_concurrent_tasks: 5,
             global_speed_limit_bps: Some(2048),
             default_proxy: Some("socks5://h:1".into()),
+            ..Default::default()
         };
         persist_config(Some(&path), &cfg);
         assert_eq!(load_config_from_disk(Some(&path)), cfg);
         assert_eq!(load_config_from_disk(None), AppConfig::default());
+    }
+
+    #[test]
+    fn media_tool_paths_wire_format_is_camel_case() {
+        let json = serde_json::json!({
+            "maxConcurrentTasks": 2,
+            "mediaYtDlpPath": "C:\\tools\\fake-yt-dlp.cmd",
+            "mediaFfmpegPath": ""
+        });
+        let c: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(c.media_yt_dlp_path.as_deref(), Some("C:\\tools\\fake-yt-dlp.cmd"));
+        // "" arrives as Some("") and is cleared by normalized() (blank = auto).
+        assert_eq!(c.media_ffmpeg_path.as_deref(), Some(""));
+        assert_eq!(c.normalized().media_ffmpeg_path, None);
+        // Old config files without the new keys still load.
+        let legacy: AppConfig = serde_json::from_value(serde_json::json!({
+            "maxConcurrentTasks": 4
+        }))
+        .unwrap();
+        assert_eq!(legacy.media_yt_dlp_path, None);
+        assert_eq!(legacy.media_ffmpeg_path, None);
+    }
+
+    #[test]
+    fn media_tool_paths_normalized_and_validated() {
+        let cfg = AppConfig {
+            media_yt_dlp_path: Some("  ".into()),
+            media_ffmpeg_path: Some(" C:\\x\\ffmpeg.exe ".into()),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(cfg.media_yt_dlp_path, None);
+        assert_eq!(cfg.media_ffmpeg_path.as_deref(), Some("C:\\x\\ffmpeg.exe"));
+
+        // A configured-but-missing path must be rejected on save.
+        let bad = AppConfig {
+            media_yt_dlp_path: Some("C:\\definitely\\missing\\yt-dlp.exe".into()),
+            ..Default::default()
+        };
+        assert!(bad.validated().is_err());
+        // An existing path (any readable file) passes validation.
+        let good = AppConfig {
+            media_yt_dlp_path: Some(env!("CARGO_MANIFEST_DIR").replace('/', "\\") + "\\..\\Cargo.toml"),
+            ..Default::default()
+        };
+        assert!(good.validated().is_ok());
+    }
+
+    #[test]
+    fn media_tool_paths_map_into_engine_config() {
+        let cfg = AppConfig {
+            media_yt_dlp_path: Some("C:\\t\\yt.cmd".into()),
+            media_ffmpeg_path: Some("C:\\t\\ff.exe".into()),
+            ..Default::default()
+        };
+        let ec = EngineConfig::from(&cfg);
+        assert_eq!(
+            ec.media_yt_dlp_path.as_deref(),
+            Some(std::path::Path::new("C:\\t\\yt.cmd"))
+        );
+        assert_eq!(
+            ec.media_ffmpeg_path.as_deref(),
+            Some(std::path::Path::new("C:\\t\\ff.exe"))
+        );
+        let none = EngineConfig::from(&AppConfig::default());
+        assert_eq!(none.media_yt_dlp_path, None);
+        assert_eq!(none.media_ffmpeg_path, None);
     }
 }

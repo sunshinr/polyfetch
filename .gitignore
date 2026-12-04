@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# One-off E2E scripts + artifacts (keep scripts on disk, never commit)
+.e2e/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

@@ -8,6 +8,7 @@ import "./App.css";
 
 type TaskStatus =
   | "probing"
+  | "waiting"
   | "downloading"
   | "paused"
   | "completed"
@@ -23,6 +24,20 @@ interface TaskProgress {
   chunks: unknown[];
 }
 
+/** Mirrors src-tauri AppConfig (camelCase serde wire format). */
+interface AppConfigDto {
+  maxConcurrentTasks: number;
+  globalSpeedLimitBps: number | null;
+  defaultProxy: string | null;
+}
+
+/** Mirrors engine TaskOptions (camelCase serde wire format). */
+interface TaskOptionsDto {
+  maxConnections?: number;
+  speedLimitBps?: number | null;
+  proxy?: string | null;
+}
+
 interface TaskRow {
   id: string;
   url: string;
@@ -31,6 +46,8 @@ interface TaskRow {
 }
 
 const SAVE_DIR_KEY = "pf-save-dir";
+const DEFAULT_CONNECTIONS_KEY = "pf-default-connections";
+const MIB = 1024 * 1024;
 
 /* ---------- formatting helpers ---------- */
 
@@ -42,6 +59,7 @@ function statusKey(s: TaskStatus | undefined): string {
 
 const STATUS_LABELS: Record<string, string> = {
   probing: "探测中",
+  waiting: "排队中",
   downloading: "下载中",
   paused: "已暂停",
   completed: "已完成",
@@ -76,6 +94,16 @@ function nameFromUrl(url: string): string {
   return url;
 }
 
+function clampConnections(value: number): number {
+  if (!Number.isFinite(value)) return 8;
+  return Math.min(64, Math.max(1, Math.round(value)));
+}
+
+function defaultConnections(): number {
+  const raw = localStorage.getItem(DEFAULT_CONNECTIONS_KEY);
+  return clampConnections(raw ? Number(raw) : 8);
+}
+
 /* ---------- App ---------- */
 
 function App() {
@@ -87,6 +115,16 @@ function App() {
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string[]>([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [setConn, setSetConn] = useState(() =>
+    String(defaultConnections()),
+  );
+  const [setSpeed, setSetSpeed] = useState("0");
+  const [setProxy, setSetProxy] = useState("");
+  const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
+  // Engine-side concurrency value returned by get_app_config (kept and sent
+  // back unchanged on save; the UI does not expose it).
+  const engineMaxTasks = useRef<number>(3);
   const tasksRef = useRef<TaskRow[]>([]);
   tasksRef.current = tasks;
 
@@ -94,6 +132,21 @@ function App() {
   useEffect(() => {
     invoke<string>("app_version")
       .then(setVersion)
+      .catch(() => {});
+  }, []);
+
+  // Load persisted engine-side settings (global limit / default proxy).
+  useEffect(() => {
+    invoke<AppConfigDto>("get_app_config")
+      .then((c) => {
+        engineMaxTasks.current = c.maxConcurrentTasks;
+        setSetSpeed(
+          c.globalSpeedLimitBps && c.globalSpeedLimitBps > 0
+            ? String(c.globalSpeedLimitBps / MIB)
+            : "0",
+        );
+        setSetProxy(c.defaultProxy ?? "");
+      })
       .catch(() => {});
   }, []);
 
@@ -129,9 +182,13 @@ function App() {
   async function handleStart() {
     setError(null);
     try {
+      const options: TaskOptionsDto = {
+        maxConnections: clampConnections(Number(setConn)),
+      };
       const id = await invoke<string>("create_task", {
         url: url.trim(),
         saveDir: saveDir.trim(),
+        options,
       });
       // Initial fill (the first broadcast frame may race with the row render).
       const snap = await invoke<TaskProgress>("query_progress", {
@@ -144,6 +201,30 @@ function App() {
       setUrl("");
     } catch (e) {
       setError(String(e));
+    }
+  }
+
+  async function saveSettings() {
+    setError(null);
+    setSettingsMsg(null);
+    try {
+      const speed = Number(setSpeed);
+      const stored: AppConfigDto = {
+        maxConcurrentTasks: engineMaxTasks.current,
+        globalSpeedLimitBps:
+          Number.isFinite(speed) && speed > 0
+            ? Math.round(speed * MIB)
+            : null,
+        defaultProxy: setProxy.trim() ? setProxy.trim() : null,
+      };
+      await invoke<AppConfigDto>("set_app_config", { config: stored });
+      localStorage.setItem(
+        DEFAULT_CONNECTIONS_KEY,
+        String(clampConnections(Number(setConn))),
+      );
+      setSettingsMsg("已保存，对新任务生效");
+    } catch (e) {
+      setError(`设置保存失败: ${String(e)}`);
     }
   }
 
@@ -160,11 +241,76 @@ function App() {
   return (
     <main className="container">
       <header className="header">
-        <h1>PolyFetch</h1>
-        <p className="subtitle" data-testid="app-version">
-          {version || "多线程断点续传下载器"}
-        </p>
+        <div className="header-row">
+          <div>
+            <h1>PolyFetch</h1>
+            <p className="subtitle" data-testid="app-version">
+              {version || "多线程断点续传下载器"}
+            </p>
+          </div>
+          <button
+            data-testid="settings-toggle"
+            className="btn small"
+            onClick={() => setShowSettings((s) => !s)}
+          >
+            {showSettings ? "收起设置" : "下载设置"}
+          </button>
+        </div>
       </header>
+
+      {showSettings && (
+        <section className="settings" data-testid="settings-panel">
+          <label className="field">
+            <span>默认线程数（1-64）</span>
+            <input
+              data-testid="set-conn"
+              className="input"
+              type="number"
+              min={1}
+              max={64}
+              value={setConn}
+              onChange={(e) => setSetConn(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>全局限速（MB/s，0=不限）</span>
+            <input
+              data-testid="set-speed"
+              className="input"
+              type="number"
+              min={0}
+              step={0.5}
+              value={setSpeed}
+              onChange={(e) => setSetSpeed(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>代理地址（空=直连）</span>
+            <input
+              data-testid="set-proxy"
+              className="input"
+              type="text"
+              placeholder="http://… 或 socks5://…"
+              value={setProxy}
+              onChange={(e) => setSetProxy(e.target.value)}
+            />
+          </label>
+          <div className="settings-actions">
+            <button
+              data-testid="btn-save-settings"
+              className="btn primary"
+              onClick={saveSettings}
+            >
+              保存设置
+            </button>
+            {settingsMsg && (
+              <span className="saved" data-testid="settings-saved">
+                {settingsMsg}
+              </span>
+            )}
+          </div>
+        </section>
+      )}
 
       <section className="new-task">
         <input
@@ -305,7 +451,8 @@ function TaskCard(props: {
         {(key === "downloading" ||
           key === "probing" ||
           key === "paused" ||
-          key === "failed") && (
+          key === "failed" ||
+          key === "waiting") && (
           <button
             data-testid="btn-cancel"
             className="btn small danger"

@@ -6,7 +6,7 @@
 //! pass `check_consistency` against a fresh probe (ETag / Last-Modified /
 //! total length) or the resource is reported as changed.
 
-use crate::types::{Chunk, ChunkStatus, EngineError, ProbeResult};
+use crate::types::{Chunk, ChunkStatus, EngineError, ProbeResult, TaskOptions};
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,11 @@ pub struct TaskMeta {
     pub created_at: u64,
     /// True when the plan is a single open-ended stream.
     pub single_stream: bool,
+    /// Snapshot of the creation options (connections / per-task speed limit /
+    /// proxy). `#[serde(default)]` keeps sidecars written by older versions
+    /// loadable; `resume_from_meta` rebuilds the run from this snapshot.
+    #[serde(default)]
+    pub options: TaskOptions,
     pub chunks: Vec<PersistChunk>,
 }
 
@@ -154,6 +159,7 @@ mod tests {
             save_path: "/tmp/file.bin".into(),
             created_at: 1_800_000_000,
             single_stream: false,
+            options: TaskOptions::default(),
             chunks: vec![
                 PersistChunk { start: 0, end: 499, done: 250, status: ChunkStatus::Running },
                 PersistChunk { start: 500, end: 999, done: 0, status: ChunkStatus::Pending },
@@ -209,6 +215,41 @@ mod tests {
         let pc = PersistChunk::from(&chunk);
         let back = Chunk::from(&pc);
         assert_eq!(back, chunk);
+    }
+
+    #[test]
+    fn options_snapshot_roundtrip_including_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("file.bin.pfmeta");
+        let mut meta = sample_meta();
+        meta.options = TaskOptions {
+            max_connections: Some(16),
+            min_chunk_size: 262_144,
+            retry_base_backoff_ms: 77,
+            speed_limit_bps: Some(987_654),
+            proxy: Some("socks5://127.0.0.1:1080".into()),
+        };
+        meta.save(&meta_path).unwrap();
+        let loaded = TaskMeta::load(&meta_path).unwrap();
+        assert_eq!(loaded.options, meta.options);
+
+        // Backward compatibility: a sidecar without the options field still
+        // loads (defaults applied by serde).
+        let legacy = r#"{
+            "url": "http://test/file.bin",
+            "final_url": "http://cdn.test/file.bin",
+            "etag": null,
+            "last_modified": null,
+            "total": 1000,
+            "filename": "file.bin",
+            "save_path": "/tmp/file.bin",
+            "created_at": 1,
+            "single_stream": false,
+            "chunks": []
+        }"#;
+        std::fs::write(&meta_path, legacy).unwrap();
+        let old = TaskMeta::load(&meta_path).unwrap();
+        assert_eq!(old.options, TaskOptions::default());
     }
 
     #[test]

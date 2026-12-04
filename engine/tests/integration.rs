@@ -223,9 +223,11 @@ async fn spawn_server(entries: &[(&'static str, Mode, u64, Option<&'static str>)
 
 fn opts(connections: usize, backoff_ms: u64) -> TaskOptions {
     TaskOptions {
-        max_connections: connections,
+        max_connections: Some(connections),
         min_chunk_size: 1024 * 1024,
         retry_base_backoff_ms: backoff_ms,
+        speed_limit_bps: None,
+        proxy: None,
     }
 }
 

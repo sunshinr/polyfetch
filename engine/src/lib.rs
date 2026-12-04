@@ -1,31 +1,39 @@
 //! PolyFetch download engine.
 //!
 //! Five sub-modules (see docs/ARCHITECTURE.md §2):
-//! - `types`    : public shared types + `EngineError`
-//! - `probe`    : URL / server capability probing (HTTP features, ranges, filenames)
-//! - `chunker`  : split a resource into downloadable chunks
-//! - `scheduler`: dynamic chunk scheduling / tail-splitting / retries (task hub)
-//! - `worker`   : concurrent download workers
-//! - `persist`  : resumable-download state persistence
+//! - `types`     : public shared types + `EngineError` + `EngineConfig`
+//! - `probe`     : URL / server capability probing (HTTP features, ranges, filenames)
+//! - `chunker`   : split a resource into downloadable chunks
+//! - `scheduler` : dynamic chunk scheduling / tail-splitting / retries (task hub)
+//! - `worker`    : concurrent download workers
+//! - `rate_limit`: two-level token buckets (per-task + engine-global)
+//! - `persist`   : resumable-download state persistence
 //!
 //! The public facade is [`EngineHandle`]: create / pause / resume / cancel
 //! tasks, query progress or subscribe to a broadcast of [`TaskProgress`].
+//! On top of the per-task pipeline it adds a **global concurrency gate**
+//! (extra tasks queue in `TaskStatus::Waiting`) and **two-level rate
+//! limiting** (task bucket × global bucket on the disk-write path).
 
 pub mod chunker;
 pub mod persist;
 pub mod probe;
+pub mod rate_limit;
 pub mod types;
 mod scheduler;
 mod worker;
 
 pub use chunker::{ChunkPlan, ChunkerConfig, PlanMode};
 pub use persist::TaskMeta;
+pub use rate_limit::TokenBucket;
 pub use types::{
-    Chunk, ChunkStatus, EngineError, ProbeResult, TaskId, TaskOptions, TaskProgress, TaskStatus,
+    Chunk, ChunkStatus, EngineConfig, EngineError, ProbeResult, TaskId, TaskOptions, TaskProgress,
+    TaskStatus,
 };
 
+use rate_limit::GlobalLimiter;
 use scheduler::TaskCore;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +53,135 @@ pub(crate) struct TaskHandle {
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
+/// Global concurrency gate: `active` counts tasks currently holding a slot
+/// (Downloading/Probing); `max` is read live so config changes apply at once.
+/// Releasing a slot emits a wake signal on `freed_tx` for the dispatcher loop.
+pub(crate) struct SlotGate {
+    max: AtomicUsize,
+    active: AtomicUsize,
+    freed_tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl SlotGate {
+    pub(crate) fn new(max: usize, freed_tx: tokio::sync::mpsc::UnboundedSender<()>) -> Self {
+        Self {
+            max: AtomicUsize::new(max.max(1)),
+            active: AtomicUsize::new(0),
+            freed_tx,
+        }
+    }
+
+    pub(crate) fn set_max(&self, max: usize) {
+        self.max.store(max.max(1), Ordering::SeqCst);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn max(&self) -> usize {
+        self.max.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Try to claim one slot (CAS against the live max).
+    pub(crate) fn try_acquire(&self) -> bool {
+        loop {
+            let a = self.active.load(Ordering::SeqCst);
+            if a >= self.max.load(Ordering::SeqCst) {
+                return false;
+            }
+            if self
+                .active
+                .compare_exchange_weak(a, a + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    /// Give a slot back and wake the dispatcher. Only call from paths that
+    /// actually held a slot (finalize / pause / cancel-of-downloading).
+    pub(crate) fn release(&self) {
+        if self.active.load(Ordering::SeqCst) > 0 {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+        let _ = self.freed_tx.send(());
+    }
+
+    /// Wake the dispatcher without changing the count (config change may have
+    /// raised `max` above `active`).
+    #[allow(dead_code)]
+    pub(crate) fn notify(&self) {
+        let _ = self.freed_tx.send(());
+    }
+}
+
+/// Engine-wide state shared between the facade and the dispatcher loop
+/// (kept Arc-separated so the dispatcher never pins `EngineHandle` itself).
+pub(crate) struct GateShared {
+    tasks: Mutex<HashMap<TaskId, Arc<TaskHandle>>>,
+    /// FIFO of task ids whose status is `Waiting`.
+    queue: Mutex<VecDeque<TaskId>>,
+    slot: Arc<SlotGate>,
+    config: std::sync::RwLock<EngineConfig>,
+    global: Arc<GlobalLimiter>,
+    /// Dispatcher wake receiver; `Some` until the dispatcher task starts.
+    dispatcher_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+    self_ref: std::sync::OnceLock<std::sync::Weak<GateShared>>,
+}
+
+impl GateShared {
+    /// Start the dispatcher task once, from a context that owns a tokio
+    /// runtime (create_task / resume_from_meta / set_config are all async or
+    /// async-command call sites). Events sent before startup stay buffered.
+    fn ensure_dispatcher(&self) {
+        let mut guard = self.dispatcher_rx.lock().unwrap();
+        if guard.is_none() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let rx = guard.take().unwrap();
+            if let Some(shared) = self.self_ref.get().and_then(|w| w.upgrade()) {
+                rt.spawn(dispatcher_loop(shared, rx));
+            }
+        }
+    }
+
+    /// Pop Waiting tasks (FIFO) while slots are free and start their runs.
+    fn dispatch_waiting(&self) {
+        loop {
+            if self.slot.active() >= self.slot.max() {
+                return;
+            }
+            let next = self.queue.lock().unwrap().pop_front();
+            let Some(id) = next else { return };
+            let handle = match self.tasks.lock().unwrap().get(&id).cloned() {
+                Some(h) => h,
+                None => continue, // stale entry (cancelled while queued)
+            };
+            if *handle.core.status.lock().unwrap() != TaskStatus::Waiting {
+                continue; // state moved on (e.g. cancelled between events)
+            }
+            if !self.slot.try_acquire() {
+                self.queue.lock().unwrap().push_front(id);
+                return;
+            }
+            *handle.core.status.lock().unwrap() = TaskStatus::Downloading;
+            start_run(&handle);
+            scheduler::broadcast_now(&handle.core);
+        }
+    }
+}
+
+async fn dispatcher_loop(shared: Arc<GateShared>, mut rx: tokio::sync::mpsc::UnboundedReceiver<()>) {
+    while rx.recv().await.is_some() {
+        shared.dispatch_waiting();
+    }
+}
+
 /// Public facade over the download engine.
 ///
 /// Clone-free shared handle: one instance serves every task. Progress frames
@@ -52,46 +189,122 @@ pub(crate) struct TaskHandle {
 /// `task_id`); per-task snapshots are available via [`Self::query_progress`].
 pub struct EngineHandle {
     client: reqwest::Client,
-    tasks: Mutex<HashMap<TaskId, Arc<TaskHandle>>>,
+    shared: Arc<GateShared>,
     progress_tx: broadcast::Sender<TaskProgress>,
 }
 
+/// Build the task HTTP client; when `proxy` is set, reqwest intercepts all
+/// protocols (plain `http://` targets are sent in absolute-URI form through
+/// the proxy, `https://` targets via CONNECT; `socks5://` needs the `socks`
+/// cargo feature, which this crate enables).
+pub(crate) fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, EngineError> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!("PolyFetch/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if let Some(p) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(p)?);
+    }
+    Ok(builder.build()?)
+}
+
 impl EngineHandle {
-    /// Build a handle with a default HTTP client (rustls, 10 redirects,
-    /// 30 s connect timeout, no overall request timeout — downloads run long).
+    /// Build a handle with the default [`EngineConfig`] (no limits, 3
+    /// concurrent tasks, direct connections).
     pub fn new() -> Result<Self, EngineError> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("PolyFetch/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()?;
-        Ok(Self::with_client(client))
+        Self::new_with_config(EngineConfig::default())
+    }
+
+    /// Build a handle with an explicit global configuration: aggregate speed
+    /// limit, concurrency gate size and default proxy.
+    pub fn new_with_config(config: EngineConfig) -> Result<Self, EngineError> {
+        let client = build_client(None)?;
+        Ok(Self::with_client_and_config(client, config))
     }
 
     pub fn with_client(client: reqwest::Client) -> Self {
+        Self::with_client_and_config(client, EngineConfig::default())
+    }
+
+    pub fn with_client_and_config(client: reqwest::Client, config: EngineConfig) -> Self {
         let (progress_tx, _) = broadcast::channel(256);
+        let (freed_tx, freed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let global = Arc::new(GlobalLimiter::new(config.global_speed_limit_bps));
+        let slot = Arc::new(SlotGate::new(config.max_concurrent_tasks, freed_tx));
+        let shared = Arc::new(GateShared {
+            tasks: Mutex::new(HashMap::new()),
+            queue: Mutex::new(VecDeque::new()),
+            slot,
+            config: std::sync::RwLock::new(config),
+            global,
+            dispatcher_rx: Mutex::new(Some(freed_rx)),
+            self_ref: std::sync::OnceLock::new(),
+        });
+        let _ = shared.self_ref.set(Arc::downgrade(&shared));
         Self {
             client,
-            tasks: Mutex::new(HashMap::new()),
+            shared,
             progress_tx,
         }
     }
 
-    /// Create and start a download task:
-    /// probe → chunk plan → pre-allocate file → persist sidecar → dispatch.
+    /// Live-update the global configuration: swaps the shared global bucket,
+    /// resizes the concurrency gate and changes the default proxy. Applies to
+    /// running tasks (rate limit) and all future tasks. Returns after storing.
+    pub fn set_config(&self, config: EngineConfig) {
+        *self.shared.config.write().unwrap() = config.clone();
+        self.shared.global.set(config.global_speed_limit_bps);
+        self.shared.slot.set_max(config.max_concurrent_tasks);
+        self.shared.ensure_dispatcher();
+        // A raised `max` may have unblocked queued tasks.
+        self.shared.slot.notify();
+    }
+
+    pub fn config(&self) -> EngineConfig {
+        self.shared.config.read().unwrap().clone()
+    }
+
+    /// Decide whether `task_id` may start downloading right now: a slot is
+    /// available **and** nobody is ahead of it in the queue (FIFO fairness —
+    /// a fresh task never jumps over queued ones). On success the task's
+    /// status flips to Downloading and its worker pool starts; otherwise the
+    /// task is parked in the queue as `Waiting`.
+    fn admit_or_queue(&self, core: &Arc<TaskCore>, handle: &Arc<TaskHandle>, id: &TaskId) {
+        let queue_empty = self.shared.queue.lock().unwrap().is_empty();
+        if queue_empty && self.shared.slot.try_acquire() {
+            *core.status.lock().unwrap() = TaskStatus::Downloading;
+            start_run(handle);
+        } else {
+            self.shared
+                .queue
+                .lock()
+                .unwrap()
+                .push_back(id.clone());
+        }
+    }
+
+    /// Create and start (or queue) a download task:
+    /// probe → chunk plan → pre-allocate file → persist sidecar → admit.
     ///
-    /// Returns as soon as the task is registered and workers are running
-    /// (the probe happens inside this call); track progress via
-    /// [`Self::subscribe`] or [`Self::query_progress`].
+    /// The task uses its own HTTP client when `options.proxy` (or the engine's
+    /// `default_proxy`) is configured. Returns as soon as the task is
+    /// registered — either downloading or `Waiting` behind the concurrency
+    /// gate; track progress via [`Self::subscribe`] or [`Self::query_progress`].
     pub async fn create_task(
         &self,
         url: impl Into<String>,
         save_dir: &Path,
         options: TaskOptions,
     ) -> Result<TaskId, EngineError> {
+        self.shared.ensure_dispatcher();
         let url = url.into();
-        let probed = probe::probe(&self.client, &url).await?;
-        let config = ChunkerConfig::new(options.max_connections, options.min_chunk_size);
+        let cfg_snapshot = self.shared.config.read().unwrap().clone();
+        let proxy = options.proxy.clone().or(cfg_snapshot.default_proxy.clone());
+        let task_client = build_client(proxy.as_deref())?;
+
+        let probed = probe::probe(&task_client, &url).await?;
+        let effective_conn = options.effective_max_connections();
+        let config = ChunkerConfig::new(effective_conn, options.min_chunk_size);
         let plan = chunker::plan(&probed, &config);
         let single_stream = plan.mode == PlanMode::SingleStream;
 
@@ -112,6 +325,10 @@ impl EngineHandle {
 
         let meta_path = TaskMeta::meta_path_for(&save_path);
         let id = gen_task_id();
+        let task_bucket = options
+            .speed_limit_bps
+            .filter(|b| *b > 0)
+            .map(|b| Arc::new(TokenBucket::new(b)));
         let core = Arc::new(TaskCore {
             id: id.clone(),
             url: url.clone(),
@@ -125,10 +342,15 @@ impl EngineHandle {
             created_at: TaskMeta::now_epoch(),
             single_stream,
             config: config.clone(),
+            options: options.clone(),
             retry_base_backoff_ms: options.retry_base_backoff_ms,
-            client: self.client.clone(),
+            client: task_client,
+            task_bucket,
+            global: self.shared.global.clone(),
+            slot: Some(self.shared.slot.clone()),
             chunks: Mutex::new(plan.chunks),
-            status: Mutex::new(TaskStatus::Downloading),
+            // Provisional: `admit_or_queue` settles Downloading vs Waiting.
+            status: Mutex::new(TaskStatus::Waiting),
             token: Mutex::new(CancellationToken::new()),
             persist_notify: tokio::sync::Notify::new(),
             progress_tx: self.progress_tx.clone(),
@@ -142,19 +364,17 @@ impl EngineHandle {
             core: core.clone(),
             workers: Mutex::new(Vec::new()),
         });
-        self.tasks.lock().unwrap().insert(id.clone(), handle.clone());
+        self.shared.tasks.lock().unwrap().insert(id.clone(), handle.clone());
 
-        let n = worker_count(&core);
-        let workers = scheduler::spawn_workers(&core, n);
-        handle.workers.lock().unwrap().extend(workers);
-        scheduler::spawn_persist_loop(core.clone());
-        scheduler::spawn_progress_loop(core.clone());
+        self.admit_or_queue(&core, &handle, &id);
         scheduler::broadcast_now(&core);
         Ok(id)
     }
 
     /// Pause a running task: stop dispatching, cancel in-flight workers, park
     /// their ledger state (`Running → Pending`, offsets preserved) and persist.
+    /// A paused task releases its concurrency slot, which lets a queued
+    /// (`Waiting`) task start immediately.
     pub async fn pause(&self, task_id: &str) -> Result<(), EngineError> {
         let handle = self.get(task_id)?;
         let core = &handle.core;
@@ -185,14 +405,21 @@ impl EngineHandle {
         }
         core.pool_size.store(0, Ordering::SeqCst);
         scheduler::save_meta_now(core);
+        // Free the global slot: paused tasks do not occupy concurrency budget.
+        if let Some(gate) = &core.slot {
+            gate.release();
+        }
         scheduler::broadcast_now(core);
         Ok(())
     }
 
     /// Resume a paused (or failed) task: re-verify the remote resource
     /// (ETag / Last-Modified / length) against the ledger, re-arm chunks and
-    /// dispatch a fresh worker pool.
+    /// dispatch a fresh worker pool. If the global concurrency gate is
+    /// saturated, the task re-enters the queue as `Waiting` and starts when a
+    /// slot frees up.
     pub async fn resume(&self, task_id: &str) -> Result<(), EngineError> {
+        self.shared.ensure_dispatcher();
         let handle = self.get(task_id)?;
         let core = &handle.core;
         {
@@ -230,13 +457,23 @@ impl EngineHandle {
             }
         }
         *core.last_speed.lock().unwrap() = 0.0;
-        *core.status.lock().unwrap() = TaskStatus::Downloading;
+        *core.status.lock().unwrap() = TaskStatus::Waiting;
 
-        let n = worker_count(core);
-        let workers = scheduler::spawn_workers(core, n);
-        handle.workers.lock().unwrap().extend(workers);
-        scheduler::spawn_persist_loop(core.clone());
-        scheduler::spawn_progress_loop(core.clone());
+        let queue_empty = self.shared.queue.lock().unwrap().is_empty();
+        if queue_empty && self.shared.slot.try_acquire() {
+            *core.status.lock().unwrap() = TaskStatus::Downloading;
+            let n = worker_count(core);
+            let workers = scheduler::spawn_workers(core, n);
+            handle.workers.lock().unwrap().extend(workers);
+            scheduler::spawn_persist_loop(core.clone());
+            scheduler::spawn_progress_loop(core.clone());
+        } else {
+            self.shared
+                .queue
+                .lock()
+                .unwrap()
+                .push_back(task_id.to_string());
+        }
         scheduler::save_meta_now(core);
         scheduler::broadcast_now(core);
         Ok(())
@@ -244,16 +481,18 @@ impl EngineHandle {
 
     /// Cancel a task and clean up: stop workers, delete the sidecar and —
     /// unless the task had already completed — the partial download file.
+    /// Cancelling a `Waiting` task removes it from the queue without ever
+    /// having occupied a slot.
     pub async fn cancel(&self, task_id: &str) -> Result<(), EngineError> {
         let handle = self.get(task_id)?;
         let core = &handle.core;
-        let was_completed = {
+        let prev = {
             let mut st = core.status.lock().unwrap();
-            let was_completed = *st == TaskStatus::Completed;
+            let prev = st.clone();
             if *st != TaskStatus::Cancelled {
                 *st = TaskStatus::Cancelled;
             }
-            was_completed
+            prev
         };
         scheduler::current_token(core).cancel();
         let workers: Vec<JoinHandle<()>> = handle.workers.lock().unwrap().drain(..).collect();
@@ -262,8 +501,25 @@ impl EngineHandle {
         }
         core.pool_size.store(0, Ordering::SeqCst);
         scheduler::save_meta_now(core);
+        match prev {
+            // Downloading held a slot → give it back (wake the dispatcher).
+            TaskStatus::Downloading | TaskStatus::Probing => {
+                if let Some(gate) = &core.slot {
+                    gate.release();
+                }
+            }
+            // Waiting never held a slot; just drop it from the queue.
+            TaskStatus::Waiting => {
+                self.shared
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .retain(|x| x != task_id);
+            }
+            _ => {}
+        }
         let _ = tokio::fs::remove_file(&core.meta_path).await;
-        if !was_completed {
+        if prev != TaskStatus::Completed {
             let _ = tokio::fs::remove_file(&core.save_path).await;
         }
         scheduler::broadcast_now(core);
@@ -271,11 +527,21 @@ impl EngineHandle {
     }
 
     /// Recover a task from an existing `.pfmeta` sidecar: load, verify the
-    /// remote resource is unchanged, restore the ledger and start downloading.
-    /// Returns a **new** task id for the recovered instance.
+    /// remote resource is unchanged, restore the ledger **and the options
+    /// snapshot** (connections / per-task speed limit / proxy) and start — or
+    /// queue — the download. Returns a **new** task id for the recovered instance.
     pub async fn resume_from_meta(&self, meta_path: &Path) -> Result<TaskId, EngineError> {
+        self.shared.ensure_dispatcher();
         let meta = TaskMeta::load(meta_path)?;
-        let fresh = probe::probe(&self.client, &meta.url).await?;
+        let cfg_snapshot = self.shared.config.read().unwrap().clone();
+        let proxy = meta
+            .options
+            .proxy
+            .clone()
+            .or(cfg_snapshot.default_proxy.clone());
+        let task_client = build_client(proxy.as_deref())?;
+
+        let fresh = probe::probe(&task_client, &meta.url).await?;
         persist::check_consistency(&meta, &fresh)?;
 
         let save_path = PathBuf::from(&meta.save_path);
@@ -293,7 +559,8 @@ impl EngineHandle {
             }
         }
 
-        let config = ChunkerConfig::default();
+        let options = meta.options.clone();
+        let config = ChunkerConfig::new(options.effective_max_connections(), options.min_chunk_size);
         let chunks: Vec<Chunk> = meta
             .chunks
             .iter()
@@ -306,8 +573,12 @@ impl EngineHandle {
                 c
             })
             .collect();
-
+        let all_done = chunks.iter().all(|c| c.is_done());
         let id = gen_task_id();
+        let task_bucket = options
+            .speed_limit_bps
+            .filter(|b| *b > 0)
+            .map(|b| Arc::new(TokenBucket::new(b)));
         let core = Arc::new(TaskCore {
             id: id.clone(),
             url: meta.url.clone(),
@@ -321,10 +592,14 @@ impl EngineHandle {
             created_at: meta.created_at,
             single_stream: meta.single_stream,
             config,
-            retry_base_backoff_ms: TaskOptions::default().retry_base_backoff_ms,
-            client: self.client.clone(),
+            options: options.clone(),
+            retry_base_backoff_ms: options.retry_base_backoff_ms,
+            client: task_client,
+            task_bucket,
+            global: self.shared.global.clone(),
+            slot: Some(self.shared.slot.clone()),
             chunks: Mutex::new(chunks),
-            status: Mutex::new(TaskStatus::Downloading),
+            status: Mutex::new(TaskStatus::Waiting),
             token: Mutex::new(CancellationToken::new()),
             persist_notify: tokio::sync::Notify::new(),
             progress_tx: self.progress_tx.clone(),
@@ -338,13 +613,20 @@ impl EngineHandle {
             core: core.clone(),
             workers: Mutex::new(Vec::new()),
         });
-        self.tasks.lock().unwrap().insert(id.clone(), handle.clone());
+        self.shared.tasks.lock().unwrap().insert(id.clone(), handle.clone());
 
-        let n = worker_count(&core);
-        let workers = scheduler::spawn_workers(&core, n);
-        handle.workers.lock().unwrap().extend(workers);
-        scheduler::spawn_persist_loop(core.clone());
-        scheduler::spawn_progress_loop(core.clone());
+        // Ledger already fully done (sidecar saved after the last byte):
+        // there is nothing to download — settle the terminal state directly
+        // instead of spawning workers that would idle forever. (No slot was
+        // acquired, so none is released here.)
+        if all_done {
+            *core.status.lock().unwrap() = TaskStatus::Completed;
+            scheduler::save_meta_now(&core);
+            scheduler::broadcast_now(&core);
+            return Ok(id);
+        }
+
+        self.admit_or_queue(&core, &handle, &id);
         scheduler::broadcast_now(&core);
         Ok(id)
     }
@@ -361,7 +643,8 @@ impl EngineHandle {
     }
 
     fn get(&self, task_id: &str) -> Result<Arc<TaskHandle>, EngineError> {
-        self.tasks
+        self.shared
+            .tasks
             .lock()
             .unwrap()
             .get(task_id)
@@ -370,8 +653,20 @@ impl EngineHandle {
     }
 }
 
-/// One worker per chunk, capped by `max_connections`; single-stream plans get
-/// exactly one worker.
+/// Start (or restart) the worker loops + periodic persist/progress loops for a
+/// task whose state is already `Downloading`. Used by direct admission
+/// (create/resume) and by the dispatcher when a queued task gets a slot.
+fn start_run(handle: &Arc<TaskHandle>) {
+    let core = &handle.core;
+    let n = worker_count(core);
+    let workers = scheduler::spawn_workers(core, n);
+    handle.workers.lock().unwrap().extend(workers);
+    scheduler::spawn_persist_loop(core.clone());
+    scheduler::spawn_progress_loop(core.clone());
+}
+
+/// One worker per chunk, capped by the effective `max_connections`;
+/// single-stream plans get exactly one worker.
 fn worker_count(core: &TaskCore) -> usize {
     if core.single_stream {
         return 1;
@@ -408,6 +703,7 @@ mod tests {
             handle.query_progress("missing"),
             Err(EngineError::TaskNotFound(_))
         ));
+        assert_eq!(handle.config(), EngineConfig::default());
     }
 
     #[test]
@@ -415,5 +711,58 @@ mod tests {
         let a = gen_task_id();
         let b = gen_task_id();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn slot_gate_counts_and_caps() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = SlotGate::new(2, tx);
+        assert!(gate.try_acquire());
+        assert!(gate.try_acquire());
+        assert!(!gate.try_acquire(), "must refuse above max");
+        gate.release();
+        assert!(gate.try_acquire());
+        gate.set_max(3);
+        assert!(gate.try_acquire());
+    }
+
+    #[test]
+    fn default_config_values() {
+        let c = EngineConfig::default();
+        assert_eq!(c.max_concurrent_tasks, 3);
+        assert_eq!(c.global_speed_limit_bps, None);
+        assert_eq!(c.default_proxy, None);
+    }
+
+    #[test]
+    fn task_options_default_resolves_connections() {
+        let o = TaskOptions::default();
+        assert_eq!(o.effective_max_connections(), 8);
+        assert_eq!(o.speed_limit_bps, None);
+        assert_eq!(o.proxy, None);
+    }
+
+    #[test]
+    fn task_options_wire_format_is_camel_case() {
+        let json = serde_json::json!({
+            "maxConnections": 4,
+            "speedLimitBps": 2048,
+            "proxy": "http://p:1"
+        });
+        let o: TaskOptions = serde_json::from_value(json).unwrap();
+        assert_eq!(o.max_connections, Some(4));
+        assert_eq!(o.speed_limit_bps, Some(2048));
+        assert_eq!(o.proxy.as_deref(), Some("http://p:1"));
+        // Empty object → defaults; unknown fields tolerated via default.
+        let empty: TaskOptions = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, TaskOptions::default());
+    }
+
+    #[test]
+    fn task_status_waiting_serializes_snake_case() {
+        assert_eq!(
+            serde_json::to_value(TaskStatus::Waiting).unwrap(),
+            serde_json::json!("waiting")
+        );
     }
 }

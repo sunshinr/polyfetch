@@ -16,6 +16,29 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+/// Two-level rate limiting on the disk-write path: every block must pass the
+/// task's own token bucket **and** the engine-wide global bucket before any
+/// byte of it is written. All workers of a task share the task bucket, and all
+/// tasks of the engine share the global bucket, so the effective throughput is
+/// `min(task_limit, global_limit)` with no busy-waiting. Returns `false` when
+/// the run token was cancelled while waiting (caller stops cleanly).
+async fn acquire_budget(core: &TaskCore, token: &CancellationToken, n: u64) -> bool {
+    if let Some(bucket) = &core.task_bucket {
+        tokio::select! {
+            _ = token.cancelled() => return false,
+            _ = bucket.acquire(n) => {}
+        }
+    }
+    if let Some(global) = core.global.current() {
+        tokio::select! {
+            _ = token.cancelled() => return false,
+            _ = global.acquire(n) => {}
+        }
+    }
+    true
+}
 
 /// Per-worker main loop: claim → execute → settle ledger → repeat.
 ///
@@ -145,6 +168,11 @@ pub(crate) async fn execute(core: &Arc<TaskCore>, item: &WorkItem) -> Outcome {
                 return Outcome::Done;
             }
             let take = (buf.len() as u64).min(write_limit - pos) as usize;
+            // Rate limiting: gate the actual bytes about to hit the disk
+            // through both token buckets (task-level × global-level).
+            if !acquire_budget(core, &token, take as u64).await {
+                return Outcome::Cancelled;
+            }
             if let Err(e) = file.seek(SeekFrom::Start(pos)).await {
                 return Outcome::Retryable(format!("seek: {e}"));
             }

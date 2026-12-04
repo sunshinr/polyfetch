@@ -109,6 +109,12 @@ pub enum ChunkStatus {
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Probing,
+    /// Queued behind the global concurrency gate: the engine already accepted
+    /// the task (probed, file pre-allocated, sidecar written) but the global
+    /// `max_concurrent_tasks` budget is exhausted. The dispatcher starts it as
+    /// soon as a running task reaches a terminal state, is paused or cancelled.
+    /// (`Paused` is user-initiated; `Waiting` is engine-initiated.)
+    Waiting,
     Downloading,
     Paused,
     Completed,
@@ -129,22 +135,68 @@ pub struct TaskProgress {
 }
 
 /// Creation options for a download task.
-#[derive(Debug, Clone)]
+///
+/// Serialized on the wire with camelCase keys and `#[serde(default)]`, so an
+/// empty/absent object resolves to the engine defaults (`{}` is valid).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct TaskOptions {
     /// Parallel connections for a ranged download (clamped to 1..=64).
-    pub max_connections: usize,
+    /// `None` = engine default ([`crate::chunker::DEFAULT_MAX_CONNECTIONS`], 8).
+    pub max_connections: Option<usize>,
     /// Below this size a chunk is not split further (bytes).
     pub min_chunk_size: u64,
     /// Exponential back-off base for chunk retries (first retry waits this long).
     pub retry_base_backoff_ms: u64,
+    /// Per-task speed limit in bytes/second (token bucket shared by all
+    /// workers of the task). `None` or `0` = unlimited.
+    pub speed_limit_bps: Option<u64>,
+    /// Proxy URL for this task, `http://` / `https://` / `socks5://` /
+    /// `socks5h://` (reqwest intercepts all protocols). `None` = fall back to
+    /// the engine's `default_proxy`, itself `None` = direct connection.
+    pub proxy: Option<String>,
 }
 
 impl Default for TaskOptions {
     fn default() -> Self {
         Self {
-            max_connections: 8,
+            max_connections: None,
             min_chunk_size: 4 * 1024 * 1024,
             retry_base_backoff_ms: 500,
+            speed_limit_bps: None,
+            proxy: None,
+        }
+    }
+}
+
+impl TaskOptions {
+    /// Effective connection count used for chunk planning (None → 8).
+    pub fn effective_max_connections(&self) -> usize {
+        self.max_connections
+            .unwrap_or(crate::chunker::DEFAULT_MAX_CONNECTIONS)
+    }
+}
+
+/// Process-wide engine configuration (global budget shared by every task of
+/// one [`crate::EngineHandle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Aggregate speed limit in bytes/second enforced by a second-level token
+    /// bucket shared by **all** tasks. `None` or `0` = unlimited.
+    pub global_speed_limit_bps: Option<u64>,
+    /// Maximum number of tasks that download simultaneously; extras queue in
+    /// `TaskStatus::Waiting` (FIFO) until a slot frees up.
+    pub max_concurrent_tasks: usize,
+    /// Default proxy applied to tasks whose `TaskOptions::proxy` is `None`.
+    pub default_proxy: Option<String>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            global_speed_limit_bps: None,
+            max_concurrent_tasks: 3,
+            default_proxy: None,
         }
     }
 }

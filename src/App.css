@@ -38,6 +38,48 @@ body {
   letter-spacing: 0.5px;
 }
 
+.header-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* ---------- settings panel ---------- */
+
+.settings {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px;
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings .field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings .field span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.saved {
+  color: var(--ok);
+  font-size: 13px;
+}
+
 .subtitle {
   margin: 4px 0 0;
   color: var(--muted);
@@ -171,6 +213,12 @@ body {
   color: var(--gray);
   background: #f3f4f6;
   border-color: var(--gray);
+}
+
+.badge-waiting {
+  color: var(--warn);
+  background: #fffbeb;
+  border-color: var(--warn);
 }
 
 .badge-downloading {

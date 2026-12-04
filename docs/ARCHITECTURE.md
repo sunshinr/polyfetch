@@ -51,25 +51,46 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 
 ### 2.1 实现说明（engine 五子件已落地）
 
-模块文件清单（`engine/src/`，除 `types`/`chunker`/`persist`/`probe` 公开外，`scheduler`/`worker` 为 crate 内部模块，经 `lib.rs` 的 `EngineHandle` 门面对外暴露）：
+模块文件清单（`engine/src/`，除 `types`/`chunker`/`persist`/`probe`/`rate_limit` 公开外，`scheduler`/`worker` 为 crate 内部模块，经 `lib.rs` 的 `EngineHandle` 门面对外暴露）：
 
 | 文件 | 内容 |
 |---|---|
-| `types.rs` | `ProbeResult`、`Chunk`、`ChunkStatus{Pending,Running,Done,Failed{retry_count}}`、`TaskProgress`、`TaskStatus{Probing,Downloading,Paused,Completed,Failed(String),Cancelled}`、`TaskOptions`、`EngineError`（thiserror：Network/Io/Http/ResourceChanged/TaskNotFound/InvalidState/Json/Unrecoverable） |
+| `types.rs` | `ProbeResult`、`Chunk`、`ChunkStatus{Pending,Running,Done,Failed{retry_count}}`、`TaskProgress`、`TaskStatus{Probing,Waiting,Downloading,Paused,Completed,Failed(String),Cancelled}`（serde snake_case，Waiting 序列化为 `"waiting"`）、`TaskOptions`（serde camelCase + default：`max_connections: Option<usize>`（None=8）、`min_chunk_size`、`retry_base_backoff_ms`、`speed_limit_bps: Option<u64>`（None/0=不限）、`proxy: Option<String>`（None=回退引擎默认代理））、`EngineConfig`（全局限速/并发数/默认代理）、`EngineError`（thiserror：Network/Io/Http/ResourceChanged/TaskNotFound/InvalidState/Json/Unrecoverable） |
 | `probe.rs` | `probe(client, url) -> ProbeResult`：先 HEAD（2xx），失败或未声明 `Accept-Ranges: bytes` 时 fallback `GET + Range: bytes=0-0`——206 → 支持 Range 且从 `Content-Range` 解析真实总长；200 → 服务器忽略 Range（立即丢弃响应体不断流）→ `supports_range=false`。文件名优先级：Content-Disposition（RFC 5987 `filename*` → 引号/裸 `filename`）→ URL path 尾段（去 query、percent-decode）→ `"download"`；`sanitize_windows_filename` 清洗 `< > : " / \ | ? *` 与控制字符、去尾点/空格、保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，大小写不敏感）加 `_` 前缀 |
 | `chunker.rs` | `plan(probe, cfg) -> ChunkPlan{mode: Parallel|SingleStream, chunks}`：不支持 Range / 长度未知 / 零长度 → 单流（`end = OPEN_END` 哨兵 = `u64::MAX-1`）；长度已知 → 段数 `min(max_connections, ceil(size/min_chunk))` 均分（余数分给前段），闭区间无缝覆盖 `[0, size-1]`。`ChunkerConfig::new` 将 max_connections clamp 到 1..=64（默认 8），min_chunk_size 默认 4 MiB |
-| `scheduler.rs` | 任务中枢 `TaskCore`（chunk 账本 Mutex、status Mutex、当轮 `CancellationToken`、`Notify`、broadcast Sender）；`claim_next_work()` 原子认领；失败指数退避重试（`base × 2^(n-1)`，上限 30 s，最多 5 次重试，耗尽任务 `Failed`）；`spawn_workers / spawn_persist_loop(2s 或信号触发) / spawn_progress_loop(500ms 聚合广播)` |
-| `worker.rs` | `worker_loop`：claim → `GET Range: bytes={start+done}-{end}`（单流恢复用 `bytes={done}-`）→ `resp.chunk()` 流式写盘（tokio File seek + write_all，每块写前重读账本 `end` 适配割让收窄）；4xx(除 416)=不可重试、416=按账本修正（账本已满→Done，否则 Fatal）、5xx/传输层=可重试、收到 200 但期望 206 → Fatal（续传会损坏文件） |
-| `persist.rs` | `TaskMeta`（url/final_url/etag/last_modified/total/filename/save_path/created_at/single_stream/chunks[{start,end,done,status}]）；`save`：`<file>.pfmeta.tmp` 写入 + fsync → rename（与下载文件同目录）；`load`；`check_consistency(meta, probe)` 比对 ETag/Last-Modified/总长，不一致报 `ResourceChanged` |
-| `lib.rs` | `EngineHandle`：`create_task(url, save_dir, options)`（probe → chunker → truncate+预分配 → persist → 派工）、`pause/resume/cancel(task_id)`、`subscribe() -> broadcast::Receiver<TaskProgress>`、`query_progress(task_id)`、`resume_from_meta(meta_path)`（含一致性校验）、`version()` |
+| `rate_limit.rs` | 两级令牌桶：`TokenBucket`（预约式实现——async Mutex 内懒补充（`rate×elapsed`，封顶 burst 1 MiB）后立即扣减，余额可为负（表示已发放未兑现的预约），返回需 sleep 的时长；不 busy-wait、无需 Notify 风暴；**空桶起步**（无免费突发），因此 n 字节 @ rate B/s 严格耗时 ≈ n/rate）；`GlobalLimiter`（`RwLock<Option<Arc<TokenBucket>>>`，运行时换桶，全任务共享） |
+| `scheduler.rs` | 任务中枢 `TaskCore`（chunk 账本 Mutex、status Mutex、当轮 `CancellationToken`、`Notify`、broadcast Sender、options 快照、task_bucket、global、slot）；`claim_next_work()` 原子认领；失败指数退避重试（`base × 2^(n-1)`，上限 30 s，最多 5 次重试，耗尽任务 `Failed`）；`spawn_workers / spawn_persist_loop(2s 或信号触发) / spawn_progress_loop(500ms 聚合广播)` |
+| `worker.rs` | `worker_loop`：claim → `GET Range: bytes={start+done}-{end}`（单流恢复用 `bytes={done}-`）→ `resp.chunk()` 流式写盘（tokio File seek + write_all，每块写前重读账本 `end` 适配割让收窄）；**写盘路径上每块先过两级令牌桶**（任务桶 × 全局桶，各 acquire 实际字节数，select 可被 run token 打断）；4xx(除 416)=不可重试、416=按账本修正（账本已满→Done，否则 Fatal）、5xx/传输层=可重试、收到 200 但期望 206 → Fatal（续传会损坏文件） |
+| `persist.rs` | `TaskMeta`（url/final_url/etag/last_modified/total/filename/save_path/created_at/single_stream/**options 快照**（serde default，旧 sidecar 无此字段可正常加载）/chunks[{start,end,done,status}]）；`save`：`<file>.pfmeta.tmp` 写入 + fsync → rename（与下载文件同目录）；`load`；`check_consistency(meta, probe)` 比对 ETag/Last-Modified/总长，不一致报 `ResourceChanged` |
+| `lib.rs` | `EngineHandle`：`new()`（默认配置）/`new_with_config(EngineConfig)`、`set_config()`（热更新：换全局桶、改并发闸门、改默认代理）、`create_task(url, save_dir, options)`（按任务构建代理 Client → probe → chunker → truncate+预分配 → persist → **admit_or_queue**）、`pause/resume/cancel(task_id)`、`query_progress(task_id)`、`subscribe() -> broadcast::Receiver<TaskProgress>`、`resume_from_meta(meta_path)`（含一致性校验 + options 快照重建；全 Done 账本直接落 Completed 终态）、`version()` |
 
 **区间约定**：`Chunk{start, end}` 为**闭区间**（`end` 是最后一个字节的偏移，含），HTTP 层等价 `Range: bytes={start+done_bytes}-{end}`；`done_bytes` 是已写字节数，完成条件 `done_bytes == end - start + 1`。单流计划的 `end = OPEN_END (u64::MAX-1)` 表示读到 EOF。
 
+### 2.2 引擎扩展（任务队列 / 两级限速 / 代理）
+
+**任务队列（全局并发闸门）**：
+- `EngineConfig.max_concurrent_tasks`（默认 3）由 `SlotGate`（`AtomicUsize active` + `AtomicUsize max`（可热改））执行；`GateShared` 持有任务表 + FIFO 队列 + 闸门 + 配置，`EngineHandle` 经 `Arc<GateShared>` 共享，dispatcher 任务只持有 `GateShared`（不钉住门面）。
+- `create_task` / `resume_from_meta` 完成探测与文件预分配后走 `admit_or_queue`：队列为空且 `try_acquire` 成功 → `Downloading` 并启动 worker 池；否则入队 → `TaskStatus::Waiting`（serde `"waiting"`）。**新任务永不插队**（队列非空时即使有空位也排队，近似 FIFO）。
+- 名额释放点：任务终态（`finalize`：Completed/Failed/Cancelled）、`pause`、`cancel`（Downloading → release；Waiting → 仅出队，从未占名额）。释放后向 dispatcher 的 mpsc 发信号，`dispatch_waiting` 循环弹出队首 Waiting 任务置 `Downloading` 并启动。
+- `Paused` 与 `Waiting` 语义区分：Paused 是用户主动暂停（不占名额，resume 时若闸门已满会重新排回 Waiting）；Waiting 是系统排队（可取消，无暂停/恢复语义）。
+- dispatcher 懒启动（首个 create/resume/set_config 调用时），启动前的事件在 unbounded channel 中缓冲；事件发送无需 runtime。
+- `resume_from_meta` 遇到账本全 Done（完成后再恢复）直接落 `Completed` 终态，不 spawn worker、不占名额。
+
+**两级限速（令牌桶）**：
+- 一级：任务桶 `TaskCore.task_bucket = options.speed_limit_bps → TokenBucket`，任务的所有 worker 共享；二级：`TaskCore.global = Arc<GlobalLimiter>`，全引擎任务共享，`set_config` 运行时换桶（对**所有**任务立即生效）。
+- worker 写盘路径上按每块实际字节数依次 acquire 任务桶与全局桶（都要过 → 实际速率 = min(任务限速, 全局限速)），acquire 包在 `select!` 中可被 run token 打断（暂停/取消响应不受限速阻塞影响）。
+- 桶空起步、预约式记账（见 rate_limit.rs），保证限速数学确定性：8 MiB @ 2 MiB/s 实测 ≥ 4 s。
+
+**代理策略**：
+- `Cargo.toml` 启用 reqwest `socks` feature；`build_client(proxy)` 按 URL 构建 Client（http/https/socks5/socks5h，reqwest 全协议拦截：纯 http 目标以绝对 URI 形式经代理转发，https 经 CONNECT）。
+- 每任务独立 Client：`options.proxy` 优先，否则回退 `EngineConfig.default_proxy`，都无 → 直连（引擎级共享 Client）。probe 与该任务全部 worker 都走任务 Client；无效代理 URL 在 `create_task` 即报错。
+- `.pfmeta` 记录 options 快照，`resume_from_meta` 用快照重建任务 Client（续传保持原代理）。
+
 **并发模型**：
 - 每任务一个 `TaskCore`（Arc 共享）：账本 `Mutex<Vec<Chunk>>` 只做短临界区（绝不跨 `.await` 持锁）；N 个 tokio worker 从 `claim_next_work()` 认领。
-- 暂停/恢复以"运行轮"为单位：每轮一个 `CancellationToken`；pause = 置 Paused + cancel 当前轮 token + join 全部 worker + 把 `Running → Pending`（`done_bytes` 保留）+ 落盘；resume = 重新 probe 一致性校验（失败保持 Paused 并返回 `ResourceChanged`）+ 换新 token + 重新派工。Failed 任务也允许 resume（重置重试计数）。
+- 暂停/恢复以"运行轮"为单位：每轮一个 `CancellationToken`；pause = 置 Paused + cancel 当前轮 token + join 全部 worker + 把 `Running → Pending`（`done_bytes` 保留）+ 落盘 + 释放并发名额；resume = 重新 probe 一致性校验（失败保持 Paused 并返回 `ResourceChanged`）+ 换新 token + 重新派工（闸门满则排回 Waiting）。Failed 任务也允许 resume（重置重试计数）。
 - 落盘集中化：worker 只发 `Notify` 信号，持久化循环在信号或 2 s 定时到达时原子写侧车文件；任务终态（Completed/Failed/Cancelled）在 `finalize` 里再强制落盘一次。
-- 进度：独立循环每 500 ms 聚合 `downloaded = Σ done_bytes` 与瞬时速度，经 `broadcast::Sender<TaskProgress>` 推送；`query_progress` 返回即时快照。
+- 进度：独立循环每 500 ms 聚合 `downloaded = Σ done_bytes` 与瞬时速度，经 `broadcast::Sender<TaskProgress>` 推送；`query_progress` 返回即时快照。Waiting 任务无运行循环，仅在状态变化时广播（downloaded=0、speed=0，帧语义不变）。
 
 **割让算法（动态负载均衡）**：`claim_next_work()` 在账本锁内原子完成"扫描 + 割让 + 交接"，保证任意两个 worker 拿到的区间不相交：
 1. 优先派发 `Pending` chunk（`Pending → Running`）。
@@ -77,9 +98,9 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 3. `2×` 阈值的意义：给原 worker 保留至少 `min_chunk_size` 的余量——远大于其单个在途网络块（≈64 KiB），配合"worker 每块写盘前重读账本 `end`、到达收缩边界即提前完成"的防御，被割区间保证未被写过、也绝不会被原 worker 越界覆盖。
 4. 失败重试由异步定时器在退避到期后把 `Failed{n} → Pending`（保留 `done_bytes`）；worker 空闲时以 150 ms 轮询等待新工作出现。
 
-**测试矩阵**（`cargo test` 全绿，51 项）：
-- 单测 45：chunker 组合（小文件/超大封顶/max_conn=1/不整除余数/不支持Range/长度未知/零长度/config clamp/无缝覆盖）、persist 写读往返 + 原子性（无 tmp 残留/覆盖写/路径约定/开区间往返/一致性 3 分支）、文件名清洗（非法字符/保留名带扩展名/尾点空格/路径成分/RFC5987 UTF-8/URL 尾段 percent-decode/无段 URL/percent 边界）、scheduler 认领原子性/不重复派发/割让阈值/割让不相交+账本排序无缝/退避曲线/退避重挂（paused time）/耗尽失败/Done-Fatal 终态、worker 416 两分支、EngineHandle 冒烟。
-- 集成 5（`tests/integration.rs`，axum 本地服务器 + 16 MiB xorshift 内存数据，零外网）：① 4 连接下载 + SHA-256 比对 + broadcast 终态帧；② 慢速端点下载中 pause（字节冻结校验）→ resume → SHA-256 一致；③ 服务器忽略 Range（200 全量）→ 单流降级成功；④ 服务器对前 2 次 Range 请求强制断连 → 退避重试后完成且 SHA-256 一致；⑤ 服务器 Range 解析单测。
+**测试矩阵**（`cargo test -p engine` 全绿，69 项）：
+- 单测 56：chunker 组合（小文件/超大封顶/max_conn=1/不整除余数/不支持Range/长度未知/零长度/config clamp/无缝覆盖）、persist 写读往返 + 原子性（无 tmp 残留/覆盖写/路径约定/开区间往返/一致性 3 分支/**options 快照往返（含 socks5 代理）+ 旧版 sidecar 兼容**）、文件名清洗（非法字符/保留名带扩展名/尾点空格/路径成分/RFC5987 UTF-8/URL 尾段 percent-decode/无段 URL/percent 边界）、scheduler 认领原子性/不重复派发/割让阈值/割让不相交+账本排序无缝/退避曲线/退避重挂（paused time）/耗尽失败/Done-Fatal 终态、worker 416 两分支、**rate_limit 令牌桶速率数学（acquire n ≈ n/limit）/空桶起步/多 worker 共享单桶/空闲间隙补偿/GlobalLimiter 0=不限**、EngineHandle 冒烟 + **SlotGate 计数封顶/默认配置/TaskOptions serde wire 格式/TaskStatus "waiting" 序列化**。
+- 集成 13（`tests/integration.rs` 5 + `tests/queue_and_rate.rs` 8，axum 本地服务器 + xorshift 内存数据，零外网）：① 4 连接下载 + SHA-256 比对 + broadcast 终态帧；② 慢速端点下载中 pause（字节冻结校验）→ resume → SHA-256 一致；③ 服务器忽略 Range（200 全量）→ 单流降级成功；④ 服务器对前 2 次 Range 请求强制断连 → 退避重试后完成且 SHA-256 一致；⑤ Range 解析单测；⑥ **8 MiB @ 2 MiB/s 任务限速 → 耗时 ≥4 s 且 <8 s + SHA-256**；⑦ **全局 4 MiB/s × 任务 2 MiB/s → ≈2 MiB/s（≈4 s）；独立引擎仅全局 4 MiB/s → ≈2 s**（两级都过）；⑧ **测试内 ~100 行极简 HTTP 正向代理（绝对 URI 解析/改写 + keep-alive 多请求计数）→ 经代理下载成功；随后直连下载代理请求数增量为 0**；⑨ **socks5 Client 构建 + 死端口探测失败干净（feature 编译证明）+ 非法代理 URL 报错**；⑩ **.pfmeta options 快照往返（中途暂停 → resume_from_meta 快照重建续传完成 + 全 Done sidecar 直接终态）**；⑪ **队列闸门：4 任务/并发 3 → 第 4 个 Waiting，取消一个后 Waiting 自动转 Downloading，全部 SHA-256**；⑫ **暂停释放名额 → Waiting 任务起跑；饱和时 resume 排回 Waiting；再取消 → 起跑完成**；⑬ Range 解析单测（第二套）。
 
 ## 3. IPC command 初步清单
 
@@ -87,13 +108,17 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 
 | Command | 参数 | 返回 | 说明 |
 |---|---|---|---|
-| `create_task` | `url: String`, `save_path: String`, `options?` | `task_id: String` | 创建下载任务：engine 内部走 probe → chunker → 建立持久化状态，然后开始调度。 |
-| `pause` | `task_id: String` | `()` | 暂停任务：scheduler 停止分派并等待在跑 worker 收尾，persist 落盘当前进度。 |
-| `resume` | `task_id: String` | `()` | 恢复任务：persist 读回进度账本，校验资源一致性（probe 复查）后继续调度。 |
-| `query_progress` | `task_id: String` | `TaskProgress`（总长、已完成、速度、chunk 明细、状态） | 进度查询；后续可改为 event 推送（tauri event system）+ 该命令兜底。 |
-| `cancel` | `task_id: String` | `()` | 取消并清理：停止 worker、删除未完成临时文件与持久化状态（或按参数保留）。 |
+| `create_task` | `url: String`, `save_dir: String`, `options?: TaskOptions`（camelCase serde，`None`/`{}` = 默认：8 连接、不限速、引擎默认代理） | `task_id: String` | 创建下载任务：engine 内部走 probe → chunker → 建立持久化状态，然后**按全局并发闸门 admit（Downloading）或排队（Waiting）**。 |
+| `pause_task` | `task_id: String` | `()` | 暂停任务：scheduler 停止分派并等待在跑 worker 收尾，persist 落盘当前进度，**释放并发名额**（触发出队下一个 Waiting 任务）。 |
+| `resume_task` | `task_id: String` | `()` | 恢复任务：persist 读回进度账本，校验资源一致性（probe 复查）后继续调度；闸门已满时任务回到 `Waiting` 排队。 |
+| `query_progress` | `task_id: String` | `TaskProgress`（总长、已完成、速度、chunk 明细、状态，状态含 `waiting`） | 进度查询；进度帧同时经 `task-progress` event 推送（本命令兜底）。 |
+| `cancel_task` | `task_id: String` | `()` | 取消并清理：停止 worker、删除未完成临时文件与持久化状态；取消 Waiting 任务仅出队。 |
+| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy}` | 读取应用设置。 |
+| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理，**对新任务生效**；全局限速对运行中任务也立即生效）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；选型理由：三项均须在 Rust 引擎侧生效，localStorage 拿不到启动时机——纯前端偏好「默认线程数」则存 localStorage）。 |
 
-已实现（骨架期）：`app_version` → `"PolyFetch 0.1.0 (engine 0.1.0)"`，用于验证 前端 → src-tauri → engine 的 IPC/依赖链路。
+已实现：`app_version` → `"PolyFetch 0.1.0 (engine 0.1.0)"`，用于验证 前端 → src-tauri → engine 的 IPC/依赖链路。
+
+前端（`src/App.tsx`）状态徽标映射含 `waiting → 排队中`；任务卡对 Waiting 任务只提供「取消」；设置面板（可折叠，`data-testid=settings-*`）提供默认线程数（1-64，localStorage）、全局限速（MB/s，0=不限）、代理地址（空=直连），保存后提示「已保存，对新任务生效」。
 
 ## 4. 构建命令备忘（Windows / 本机特有约束）
 
@@ -115,10 +140,14 @@ pnpm tauri build     # 产物打包
 - target 目录在仓库外，`src-tauri/target` 不会出现在 git 里。
 - 若换机器/换 MSVC 版本无 D8050 问题，可去掉该变量，但保留它也无害。
 
-### 已验证命令（2026-xx，本会话）
+### 已验证命令（引擎扩展迭代，本会话）
 
 | 命令 | 结果 |
 |---|---|
-| `$env:CARGO_TARGET_DIR='C:\ct'; cargo check` | exit 0 |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo check --workspace --all-targets` | exit 0 |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo test -p engine` | exit 0（69 项全绿：单测 56 + 集成 13） |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo test --workspace` | exit 0（73 项全绿，含 src-tauri 4 项 AppConfig 归一化/校验/落盘往返） |
 | `pnpm build`（tsc && vite build） | exit 0 |
+| `node .e2e/e2e_v2.mjs` | exit 0（GUI E2E 28/28：设置面板渲染 + 配置重置、队列 4 任务/并发 3 状态流转 + sha256、全局 1 MB/s 限速速度显示 ±30% + sha256） |
+| `node .e2e/e2e_drive.mjs` | exit 0（旧版 GUI E2E 回归 27/27 全绿） |
 | `pnpm tauri dev` | 窗口启动，页面显示 `PolyFetch 0.1.0 (engine 0.1.0)` |

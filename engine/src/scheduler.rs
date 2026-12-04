@@ -18,7 +18,8 @@
 
 use crate::chunker::ChunkerConfig;
 use crate::persist::{PersistChunk, TaskMeta};
-use crate::types::{Chunk, ChunkStatus, TaskId, TaskProgress, TaskStatus};
+use crate::rate_limit::GlobalLimiter;
+use crate::types::{Chunk, ChunkStatus, TaskId, TaskOptions, TaskProgress, TaskStatus};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,8 +48,20 @@ pub(crate) struct TaskCore {
     pub created_at: u64,
     pub single_stream: bool,
     pub config: ChunkerConfig,
+    /// Full creation-options snapshot (mirrored into `.pfmeta` on every save).
+    pub options: TaskOptions,
     pub retry_base_backoff_ms: u64,
+    /// HTTP client for this task (built per-task when a proxy is configured).
     pub client: reqwest::Client,
+    /// Level-1 rate limiter: bucket shared by this task's workers
+    /// (`None` = per-task unlimited).
+    pub task_bucket: Option<Arc<crate::rate_limit::TokenBucket>>,
+    /// Level-2 rate limiter: engine-wide shared bucket (always present).
+    pub global: Arc<GlobalLimiter>,
+    /// Global concurrency gate slot; `Some` while the engine owns the task.
+    /// Release happens on finalize (terminal state); pause/cancel release via
+    /// the engine directly.
+    pub slot: Option<Arc<crate::SlotGate>>,
     /// Chunk ledger; short critical sections only.
     pub chunks: Mutex<Vec<Chunk>>,
     pub status: Mutex<TaskStatus>,
@@ -265,7 +278,7 @@ fn schedule_retry(core: Arc<TaskCore>, chunk_index: usize) {
 }
 
 /// Enter a terminal state exactly once: cancel the run token, persist the
-/// final ledger, broadcast the final frame.
+/// final ledger, broadcast the final frame, release the concurrency slot.
 pub(crate) fn finalize(core: &Arc<TaskCore>, status: TaskStatus) {
     {
         let mut st = core.status.lock().unwrap();
@@ -281,6 +294,11 @@ pub(crate) fn finalize(core: &Arc<TaskCore>, status: TaskStatus) {
     current_token(core).cancel();
     save_meta_now(core);
     broadcast_now(core);
+    // Terminal state frees a global-concurrency slot → the engine dispatcher
+    // starts the next Waiting task (slot release also emits the wake signal).
+    if let Some(gate) = &core.slot {
+        gate.release();
+    }
 }
 
 pub(crate) fn build_meta(core: &TaskCore, chunks: &[Chunk]) -> TaskMeta {
@@ -294,6 +312,7 @@ pub(crate) fn build_meta(core: &TaskCore, chunks: &[Chunk]) -> TaskMeta {
         save_path: core.save_path.to_string_lossy().into_owned(),
         created_at: core.created_at,
         single_stream: core.single_stream,
+        options: core.options.clone(),
         chunks: chunks.iter().map(PersistChunk::from).collect(),
     }
 }
@@ -414,8 +433,12 @@ pub(crate) mod test_support {
             created_at: 0,
             single_stream,
             config: ChunkerConfig::default(),
+            options: TaskOptions::default(),
             retry_base_backoff_ms: 1,
             client: reqwest::Client::new(),
+            task_bucket: None,
+            global: Arc::new(GlobalLimiter::new(None)),
+            slot: None,
             chunks: Mutex::new(chunks),
             status: Mutex::new(TaskStatus::Downloading),
             token: Mutex::new(CancellationToken::new()),

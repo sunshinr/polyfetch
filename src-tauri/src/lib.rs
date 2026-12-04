@@ -10,9 +10,12 @@ use engine::{EngineConfig, EngineHandle, TaskId, TaskOptions, TaskProgress};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod bridge;
+mod registry;
 
 /// Shared application state: one engine handle serves every task, plus the
 /// persisted app configuration (mirror of the engine's `EngineConfig`) and
@@ -30,6 +33,10 @@ pub struct AppState {
     pub bridge_handshake_path: Option<PathBuf>,
     /// Where bridge downloads land (Downloads dir, env-overridable).
     pub bridge_save_dir: PathBuf,
+    /// `pfdownload://` target URL decoded from the command line at startup,
+    /// waiting for the webview to pull it (`take_pending_protocol_url`).
+    /// `None` when this instance was not launched through the protocol.
+    pub pending_protocol_url: Mutex<Option<String>>,
 }
 
 /// Frontend-facing application settings (camelCase on the wire).
@@ -62,6 +69,14 @@ pub struct AppConfig {
     /// Bridge listen port (first attempt; occupied ports increment up to
     /// 10 tries and the winning port is written to the handshake file).
     pub bridge_port: u16,
+    /// Close button behavior: `true` (default) hides the window into the
+    /// tray (process keeps running); `false` really exits the app.
+    pub close_to_tray: bool,
+    /// Autostart with Windows (HKCU Run entry `"<exe>" --hidden`), default off.
+    pub launch_on_startup: bool,
+    /// Register the `pfdownload://` protocol class in HKCU (shell dispatch →
+    /// `"<exe>" "%1"`), default off.
+    pub register_protocol: bool,
 }
 
 impl Default for AppConfig {
@@ -74,6 +89,9 @@ impl Default for AppConfig {
             media_ffmpeg_path: None,
             bridge_enabled: true,
             bridge_port: bridge::DEFAULT_BRIDGE_PORT,
+            close_to_tray: true,
+            launch_on_startup: false,
+            register_protocol: false,
         }
     }
 }
@@ -132,6 +150,10 @@ impl AppConfig {
 
 impl From<&AppConfig> for EngineConfig {
     fn from(c: &AppConfig) -> Self {
+        // NOTE: this literal must stay exhaustive over EngineConfig's fields.
+        // The system-integration flags (close_to_tray / launch_on_startup /
+        // register_protocol) are host-integration concerns and intentionally
+        // do NOT map into the engine config.
         EngineConfig {
             global_speed_limit_bps: c.global_speed_limit_bps,
             max_concurrent_tasks: c.max_concurrent_tasks,
@@ -310,11 +332,45 @@ async fn set_app_config(
 ) -> Result<AppConfig, String> {
     let normalized = config.normalized();
     normalized.validated()?;
-    let bridge_changed = {
+    let (bridge_changed, autostart_changed, protocol_changed) = {
         let old = state.config.lock().unwrap().clone();
-        old.bridge_enabled != normalized.bridge_enabled
-            || old.bridge_port != normalized.bridge_port
+        (
+            old.bridge_enabled != normalized.bridge_enabled
+                || old.bridge_port != normalized.bridge_port,
+            old.launch_on_startup != normalized.launch_on_startup,
+            old.register_protocol != normalized.register_protocol,
+        )
     };
+    // System-integration side effects run BEFORE the config commit: a failed
+    // registry op aborts the save (frontend sees the error, state stays
+    // consistent). Every op is idempotent, and the write paths verify their
+    // own result, so a retry after a partial failure self-heals.
+    if autostart_changed || protocol_changed {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("获取当前 exe 路径失败: {e}"))?;
+        if autostart_changed {
+            if normalized.launch_on_startup {
+                registry::set_autostart(&exe)?;
+                let want = registry::autostart_command_line(&exe);
+                if registry::get_autostart()?.as_deref() != Some(want.as_str()) {
+                    return Err("自启动注册表项写入后校验不一致".to_string());
+                }
+            } else {
+                registry::unset_autostart()?;
+            }
+        }
+        if protocol_changed {
+            if normalized.register_protocol {
+                registry::set_pfdownload_protocol(&exe)?;
+                let want = registry::protocol_command_line(&exe);
+                if registry::get_pfdownload_protocol()?.as_deref() != Some(want.as_str()) {
+                    return Err("协议注册表项写入后校验不一致".to_string());
+                }
+            } else {
+                registry::unset_pfdownload_protocol()?;
+            }
+        }
+    }
     {
         let mut guard = state.config.lock().unwrap();
         *guard = normalized.clone();
@@ -374,6 +430,75 @@ async fn restart_bridge(state: &AppState, notify: Option<tauri::AppHandle>) -> R
     Ok(())
 }
 
+/// Frontend-facing answer for a `pfdownload://` activation: the decoded
+/// inner URL plus a save-dir fallback (env-overridable bridge dir, i.e.
+/// Downloads) for instances whose webview localStorage is still empty.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingProtocol {
+    pub url: String,
+    pub suggested_save_dir: String,
+}
+
+/// The frontend pulls (and clears) the protocol URL once, right after mount.
+/// Pull-based on purpose: an event emitted before the webview finished
+/// loading would be lost, a pull cannot miss.
+#[tauri::command]
+fn take_pending_protocol_url(state: State<'_, AppState>) -> Option<PendingProtocol> {
+    let url = state.pending_protocol_url.lock().unwrap().take()?;
+    Some(PendingProtocol {
+        url,
+        suggested_save_dir: state.bridge_save_dir.display().to_string(),
+    })
+}
+
+/// Show (and focus) the main window — used by the tray icon click and the
+/// tray "显示主窗口" menu item, and after protocol activation from the
+/// hidden state.
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+/// Build the system tray: PolyFetch icon, tooltip, menu (显示主窗口 / 退出),
+/// left-click restores the window. Menu "退出" is the one true exit path
+/// (bypassing close-to-tray) via `app.exit(0)`.
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "pf-show", "显示主窗口", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "pf-quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    TrayIconBuilder::with_id("polyfetch-tray")
+        .icon(
+            app.default_window_icon()
+                .expect("tauri.conf.json bundle icon missing")
+                .clone(),
+        )
+        .tooltip("PolyFetch")
+        .menu(&menu)
+        // Left click = restore window; right click opens the menu.
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "pf-show" => show_main_window(app),
+            "pf-quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
 /// Forward every engine progress frame to the webview as `task-progress`.
 /// Broadcast lag means slow consumers: skip the missed frames gracefully and
 /// keep going — the UI also polls `query_progress`, so nothing is lost.
@@ -419,10 +544,37 @@ fn spawn_video_forwarder(app: AppHandle, engine: Arc<EngineHandle>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Command-line switches read once, before the event loop:
+    //   --hidden              -> start with the main window hidden (tray
+    //                            resident; written by the autostart Run entry)
+    //   pfdownload://<target> -> protocol activation: decode the inner URL and
+    //                            park it for the webview's first pull
+    let args: Vec<String> = std::env::args().collect();
+    let start_hidden = args.iter().any(|a| a == "--hidden");
+    let pending_protocol = args.iter().find_map(|a| registry::parse_pfdownload_arg(a));
+    let has_pending_protocol = pending_protocol.is_some();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .on_window_event(|window, event| {
+            // Close-button semantics, decided by the persisted toggle:
+            // close_to_tray = true  -> prevent_close() + hide (tray keeps the
+            //                         process alive; tray menu 退出 really exits)
+            // close_to_tray = false -> fall through, window closes, app exits
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let close_to_tray = {
+                    let state = app.state::<AppState>();
+                    state.config.lock().unwrap().close_to_tray
+                };
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .setup(move |app| {
+            // move: setup consumes `start_hidden` / `pending_protocol`
             let config_path = app
                 .path()
                 .app_config_dir()
@@ -443,9 +595,25 @@ pub fn run() {
                 bridge: Mutex::new(None),
                 bridge_handshake_path: handshake_path.clone(),
                 bridge_save_dir: bridge_save_dir.clone(),
+                pending_protocol_url: Mutex::new(pending_protocol),
             });
+            if start_hidden {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            } else if has_pending_protocol {
+                // Protocol activation while the window is not shown yet (or
+                // configured hidden): surface the window so the user sees the
+                // task the link created.
+                show_main_window(app.handle());
+            }
             spawn_progress_forwarder(app.handle().clone(), engine.clone());
             spawn_video_forwarder(app.handle().clone(), engine);
+            if let Err(e) = build_tray(app.handle()) {
+                // Tray is optional infrastructure like the bridge: a failure
+                // (rare, e.g. explorer dead) must not take the app down.
+                eprintln!("[polyfetch] tray failed to start: {e}");
+            }
             if config.bridge_enabled {
                 // The bridge is optional infrastructure: a bind/handshake
                 // failure must not take the app down — log and keep going.
@@ -470,7 +638,8 @@ pub fn run() {
             cancel_video,
             query_video_status,
             get_app_config,
-            set_app_config
+            set_app_config,
+            take_pending_protocol_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -587,6 +756,76 @@ mod tests {
         persist_config(Some(&path), &cfg);
         assert_eq!(load_config_from_disk(Some(&path)), cfg);
         assert_eq!(load_config_from_disk(None), AppConfig::default());
+    }
+
+    #[test]
+    fn system_integration_defaults() {
+        let d = AppConfig::default();
+        assert!(d.close_to_tray, "close-to-tray defaults ON (tray-resident close)");
+        assert!(!d.launch_on_startup, "autostart defaults OFF");
+        assert!(!d.register_protocol, "protocol registration defaults OFF");
+    }
+
+    #[test]
+    fn system_integration_wire_format_is_camel_case() {
+        let json = serde_json::json!({
+            "closeToTray": false,
+            "launchOnStartup": true,
+            "registerProtocol": true
+        });
+        let c: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(!c.close_to_tray);
+        assert!(c.launch_on_startup);
+        assert!(c.register_protocol);
+    }
+
+    #[test]
+    fn system_integration_legacy_config_gets_defaults() {
+        // Old config files (pre system-integration) load with the documented
+        // defaults for the three new flags.
+        let legacy: AppConfig = serde_json::from_value(serde_json::json!({
+            "maxConcurrentTasks": 2,
+            "bridgeEnabled": false
+        }))
+        .unwrap();
+        assert_eq!(legacy.max_concurrent_tasks, 2);
+        assert!(!legacy.bridge_enabled);
+        assert!(legacy.close_to_tray);
+        assert!(!legacy.launch_on_startup);
+        assert!(!legacy.register_protocol);
+    }
+
+    #[test]
+    fn system_integration_roundtrips_through_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = AppConfig {
+            close_to_tray: false,
+            launch_on_startup: true,
+            register_protocol: true,
+            ..Default::default()
+        };
+        persist_config(Some(&path), &cfg);
+        assert_eq!(load_config_from_disk(Some(&path)), cfg);
+    }
+
+    #[test]
+    fn system_integration_fields_stay_out_of_engine_config() {
+        // The three host-integration flags do not exist in EngineConfig; the
+        // From impl stays a complete literal over the engine's own fields.
+        let cfg = AppConfig {
+            close_to_tray: false,
+            launch_on_startup: true,
+            register_protocol: true,
+            ..Default::default()
+        };
+        let ec = EngineConfig::from(&cfg);
+        let base = EngineConfig::from(&AppConfig::default());
+        assert_eq!(ec.global_speed_limit_bps, base.global_speed_limit_bps);
+        assert_eq!(ec.max_concurrent_tasks, base.max_concurrent_tasks);
+        assert_eq!(ec.default_proxy, base.default_proxy);
+        assert_eq!(ec.media_yt_dlp_path, base.media_yt_dlp_path);
+        assert_eq!(ec.media_ffmpeg_path, base.media_ffmpeg_path);
     }
 
     #[test]

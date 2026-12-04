@@ -33,6 +33,9 @@ interface AppConfigDto {
   mediaFfmpegPath: string | null;
   bridgeEnabled: boolean;
   bridgePort: number;
+  closeToTray: boolean;
+  launchOnStartup: boolean;
+  registerProtocol: boolean;
 }
 
 /** Mirrors engine TaskOptions (camelCase serde wire format). */
@@ -40,6 +43,12 @@ interface TaskOptionsDto {
   maxConnections?: number;
   speedLimitBps?: number | null;
   proxy?: string | null;
+}
+
+/** Answer of `take_pending_protocol_url` (pfdownload:// activation). */
+interface PendingProtocolDto {
+  url: string;
+  suggestedSaveDir: string;
 }
 
 /* ---------- media pipeline DTOs (engine/src/media.rs serde wire formats) ----------
@@ -333,6 +342,10 @@ function App() {
   const [setFfmpeg, setSetFfmpeg] = useState("");
   const [setBridge, setSetBridge] = useState(true);
   const [setBridgePort, setSetBridgePort] = useState("17610");
+  // System-integration toggles (close behavior / autostart / protocol class).
+  const [setCloseToTray, setSetCloseToTray] = useState(true);
+  const [setLaunchOnStartup, setSetLaunchOnStartup] = useState(false);
+  const [setRegisterProtocol, setSetRegisterProtocol] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
   // Engine-side concurrency value returned by get_app_config (kept and sent
   // back unchanged on save; the UI does not expose it).
@@ -400,8 +413,26 @@ function App() {
         setSetFfmpeg(c.mediaFfmpegPath ?? "");
         setSetBridge(c.bridgeEnabled);
         setSetBridgePort(String(c.bridgePort || 17610));
+        setSetCloseToTray(c.closeToTray);
+        setSetLaunchOnStartup(c.launchOnStartup);
+        setSetRegisterProtocol(c.registerProtocol);
       })
       .catch(() => {});
+  }, []);
+
+  // pfdownload:// activation (fresh instance): pull the URL the Rust side
+  // decoded from the command line and start the download with the remembered
+  // save dir; when this webview's localStorage is empty (first ever launch
+  // via the protocol) fall back to the Rust-suggested dir (Downloads).
+  useEffect(() => {
+    invoke<PendingProtocolDto | null>("take_pending_protocol_url")
+      .then((pending) => {
+        if (!pending?.url) return;
+        const dir = (saveDir || pending.suggestedSaveDir).trim();
+        startTask(pending.url, dir);
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Live progress stream: one event carries every task's frames (frame has task_id).
@@ -490,15 +521,16 @@ function App() {
     if (typeof sel === "string") setSaveDir(sel);
   }
 
-  async function handleStart() {
+  /** Shared task-creation path: GUI 开始下载 button and pfdownload:// activation. */
+  async function startTask(taskUrl: string, dir: string) {
     setError(null);
     try {
       const options: TaskOptionsDto = {
         maxConnections: clampConnections(Number(setConn)),
       };
       const id = await invoke<string>("create_task", {
-        url: url.trim(),
-        saveDir: saveDir.trim(),
+        url: taskUrl,
+        saveDir: dir,
         options,
       });
       // Initial fill (the first broadcast frame may race with the row render).
@@ -507,12 +539,18 @@ function App() {
       }).catch(() => null);
       setTasks((prev) => [
         ...prev,
-        { id, url: url.trim(), name: nameFromUrl(url.trim()), progress: snap },
+        { id, url: taskUrl, name: nameFromUrl(taskUrl), progress: snap },
       ]);
-      setUrl("");
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  async function handleStart() {
+    const taskUrl = url.trim();
+    if (!taskUrl) return;
+    await startTask(taskUrl, saveDir.trim());
+    setUrl("");
   }
 
   async function saveSettings() {
@@ -533,6 +571,9 @@ function App() {
         bridgePort: Number.isFinite(Number(setBridgePort)) && Number(setBridgePort) > 0
           ? Math.floor(Number(setBridgePort))
           : 0,
+        closeToTray: setCloseToTray,
+        launchOnStartup: setLaunchOnStartup,
+        registerProtocol: setRegisterProtocol,
       };
       await invoke<AppConfigDto>("set_app_config", { config: stored });
       localStorage.setItem(
@@ -789,6 +830,34 @@ function App() {
               value={setBridgePort}
               onChange={(e) => setSetBridgePort(e.target.value)}
             />
+          </label>
+          <p className="settings-heading">系统集成</p>
+          <label className="field checkbox">
+            <input
+              data-testid="set-close-to-tray"
+              type="checkbox"
+              checked={setCloseToTray}
+              onChange={(e) => setSetCloseToTray(e.target.checked)}
+            />
+            <span>关闭时最小化到托盘（关闭按钮隐藏窗口，托盘「退出」才真正退出）</span>
+          </label>
+          <label className="field checkbox">
+            <input
+              data-testid="set-launch-on-startup"
+              type="checkbox"
+              checked={setLaunchOnStartup}
+              onChange={(e) => setSetLaunchOnStartup(e.target.checked)}
+            />
+            <span>开机自启动（写入当前用户注册表 Run 项，以托盘方式启动）</span>
+          </label>
+          <label className="field checkbox">
+            <input
+              data-testid="set-register-protocol"
+              type="checkbox"
+              checked={setRegisterProtocol}
+              onChange={(e) => setSetRegisterProtocol(e.target.checked)}
+            />
+            <span>注册 pfdownload:// 协议（浏览器/网页可唤起 PolyFetch 下载）</span>
           </label>
           <div className="settings-actions">
             <button

@@ -177,8 +177,9 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 | `download_video` | `url: String`, `save_dir: String`, `options?: TaskOptions`, `video_format_id?: String`, `audio_format_id?: String`, `keep_temp?: bool` | `VideoTask`（camelCase：`id/title/webpageUrl/videoTrackId/audioTrackId/tempDir/outputPath/keepTemp/status`） | 启动视频下载（内部重新 parse → 按格式 id 选轨，`None`=best → 双轨 `create_task` → 后台编排合并）。返回后实时状态走 `video-progress` 事件与 `query_video_status`。 |
 | `cancel_video` | `video_task_id: String` | `()` | 取消视频任务（任意阶段，幂等；终态 no-op）：取消双轨、杀 yt-dlp/ffmpeg 子进程、清临时目录与半成品。 |
 | `query_video_status` | `video_task_id: String` | `VideoTaskStatus`（serde snake_case：`"parsing"` \| `{"downloading_tracks":{video,audio}}` \| `"merging"` \| `{"completed":{path}}` \| `{"failed":msg}` \| `"cancelled"`） | 视频任务状态机快照（兜底 / 首帧填充）。 |
-| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy, mediaYtDlpPath, mediaFfmpegPath, bridgeEnabled, bridgePort}` | 读取应用设置（工具路径为可选字符串，`null`=自动发现）。 |
-| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理 / **yt-dlp、ffmpeg 路径**）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；纯前端偏好「默认线程数」存 localStorage）。**工具路径校验**：填了但路径不存在 → 保存即报错（不静默回退）；空=自动发现（`PATH` → WinGet 标准落点）。**桥热更新**：`bridgeEnabled`/`bridgePort` 变化时停旧桥（graceful shutdown）并按新配置重绑端口、重写握手文件；关桥时删除 `bridge.json`。 |
+| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy, mediaYtDlpPath, mediaFfmpegPath, bridgeEnabled, bridgePort, closeToTray, launchOnStartup, registerProtocol}` | 读取应用设置（工具路径为可选字符串，`null`=自动发现；系统集成三开关见 §6）。 |
+| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理 / **yt-dlp、ffmpeg 路径**）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；纯前端偏好「默认线程数」存 localStorage）。**工具路径校验**：填了但路径不存在 → 保存即报错（不静默回退）；空=自动发现（`PATH` → WinGet 标准落点）。**桥热更新**：`bridgeEnabled`/`bridgePort` 变化时停旧桥（graceful shutdown）并按新配置重绑端口、重写握手文件；关桥时删除 `bridge.json`。**系统集成副作用**：`launchOnStartup` / `registerProtocol` 变化时在提交前写/删 HKCU 注册表（见 §6），失败则整个保存报错回滚（写后读校验一致才提交）。 |
+| `take_pending_protocol_url` | — | `null` 或 `{url, suggestedSaveDir}`（camelCase） | 取走（并清空）`pfdownload://` 唤起时命令行解析出的目标 URL；`suggestedSaveDir` 是 Rust 侧兜底目录（下载目录，`POLYFETCH_BRIDGE_SAVE_DIR` env 可覆盖）。前端挂载后拉取一次（拉模式不会像事件那样在 webview 加载完成前丢失）。 |
 
 事件转发：setup 内两个常驻循环 —— `subscribe()` → `task-progress`（既有），`subscribe_video()` → `video-progress`（camelCase `VideoProgress{videoTaskId,title,status,videoTrackId?,audioTrackId?}`）；Lagged 优雅跳过，模式一致。第三个事件源是**桥服务**：`bridge-task`（`{taskId, url, port}`，浏览器扩展经桥创建任务时发出，前端据此补任务行，字节进度仍走 `task-progress`）。
 
@@ -243,6 +244,21 @@ GUI E2E 与 `pnpm tauri dev` 未在本轮重跑（前端与 IPC 归下一棒；e
 
 **回归注意**：WebView2 profile 持久化 localStorage（`pf-default-connections`），强杀进程会丢最近写入——e2e_media 收尾已删除 profile；v2 的 CDP onmessage 增加了 teardown 帧防御（断言语义未变）。
 
+### 系统集成迭代（本会话：托盘 + 自启动 + pfdownload:// 协议）
+
+| 命令 | 结果 |
+|---|---|
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo check --all-targets` | exit 0（无 warning） |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo test` | exit 0（**126 项全绿 + 1 项 `#[ignore]`**：engine 94 + src-tauri 32（新增 registry 8 项 + 系统集成配置 5 项，基线 113 → 126）） |
+| `pnpm build`（tsc && vite build） | exit 0 |
+| `node .e2e/e2e_sys.mjs` | exit 0（**系统集成 E2E 34/34 全绿**：托盘链（真 WM_CLOSE → 进程存活 + 主窗隐藏）→ 三开关翻转保存 + HKCU reg query 断言 + 重启读回 → **真 pfdownload:// shell 派发**（OS 经注册类拉起 dev exe → 任务创建 → 文件落 Downloads 1048576 字节 sha 匹配）→ 注册表零残留核验） |
+| `node .e2e/e2e_drive.mjs` | exit 0（回归 27/27 全绿） |
+| `node .e2e/e2e_v2.mjs` | exit 0（回归 28/28 全绿） |
+| `node .e2e/e2e_media.mjs` | exit 0（回归 38/38 全绿） |
+| `node .e2e/e2e_bridge.mjs` | exit 0（回归 29/29 全绿；首轮 28/29——「GUI booted with version line」为既有启动竞态 flake，复跑通过） |
+
+**本会话修复的实现 bug**（E2E 抓出来的）：① 协议查询/删除误把 HKCU 全路径传给以 `Software\Classes` 为基准的相对操作 → 写/读/删全部落到嵌套伪键 `Classes\Software\Classes\…`（改为裸类名 + 回归测试守护）；② `get_pfdownload_protocol` 同样传了全路径 → 写后校验不一致导致保存失败回滚；③ Windows ShellExecute 协议派发会在 URI 尾部附加字面 `/` → 解析器剥离（`%2F` 不受影响），否则引擎拿到的 URL 尾段为空、文件名回退 `download`。
+
 ## 5. 浏览器桥（browser bridge，`src-tauri/src/bridge.rs` + `extension/`）
 
 让浏览器扩展把下载交给 PolyFetch 接管。完整协议、安全模型论证与 Firefox 适配注意事项见 `docs/BROWSER_EXTENSION.md`；此处只记架构要点。
@@ -266,3 +282,52 @@ GUI E2E 与 `pnpm tauri dev` 未在本轮重跑（前端与 IPC 归下一棒；e
 **扩展结构**（`extension/`，MV3，纯原生 JS）：`background.js`（service worker：端口发现 + token 缓存、`webRequest.onResponseStarted` 嗅探 video/audio/octet-stream/zip/pdf 及 ≥8MiB 大文件、contextMenus 三类右键接管、popup 消息总线、badge）、`content.js`（页面 `a[href]` 后缀扫描增量并入列表 + 接管 toast）、`popup.html/js/css`（嗅探列表 + 全部接管 + 连接徽标 + 桥端口设置，中文）、`icons/`（ffmpeg 由 tauri 图标 scale 生成）。嗅探去重（同 URL 一次）、内存上限 500 条、镜像 `storage.session`。
 
 **测试**：`bridge.rs` `#[cfg(test)]` 10 项（握手往返/目录失败/token 强度/bind 重试/401/CORS 分支/Host 403/413/端到端下载+header 逐请求到达+sha256/错误码映射）+ `lib.rs` bridge 配置 1 项；E2E `.e2e/e2e_bridge.mjs` 29 断言（真实 dev + 真实 4 MiB range-server：ping 一致性 → Bearer 建任务 → GUI 行 completed → 落盘 sha256 → 全套安全断言）。
+
+## 6. 系统集成（托盘 / 自启动 / pfdownload:// 协议，`src-tauri/src/registry.rs` + `lib.rs`）
+
+三项 Windows 系统集成全部只写 **HKCU**（无需管理员），注册表操作集中在 `registry.rs`，配置位在 `AppConfig`（serde camelCase，缺键时按默认值加载）。
+
+### 6.1 AppConfig 字段表（系统集成相关）
+
+| 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `closeToTray` | `bool` | `true` | 关窗行为：开=点 X 隐藏窗口到托盘（进程驻留，托盘「退出」才真正退出）；关=X 真正退出。 |
+| `launchOnStartup` | `bool` | `false` | 开机自启动开关，副作用写/删 HKCU Run 值 `PolyFetch`。 |
+| `registerProtocol` | `bool` | `false` | `pfdownload://` 协议注册开关，副作用建/删 HKCU 协议类键树。 |
+
+这三个字段是**宿主集成关注点**，刻意不映射进 `EngineConfig`（`From<&AppConfig>` 保持对 EngineConfig 字段的完整字面量；`system_integration_fields_stay_out_of_engine_config` 测试守护）。
+
+### 6.2 系统托盘（`lib.rs::build_tray`）
+
+- `tauri` 开 `tray-icon` feature；`TrayIconBuilder::with_id("polyfetch-tray")`：图标用 `tauri.conf.json` bundle 图标（`default_window_icon`），tooltip `PolyFetch`，右键菜单 = 「显示主窗口（pf-show）/ 退出（pf-quit）」，`show_menu_on_left_click(false)` 让**左键单击=恢复主窗口**（show + unminimize + focus），右键才弹菜单。
+- 菜单「退出」走 `app.exit(0)` **真退出**——这是托盘驻留模式下唯一的正式退出入口。
+- 托盘构建失败（极罕见，如 explorer 死亡）只打日志不崩（与桥同策略：可选基础设施）。
+
+### 6.3 关窗行为（`on_window_event` CloseRequested）
+
+```
+CloseRequested（点 X / WM_CLOSE / 脚本 window.close()）
+  ├─ closeToTray = true  → api.prevent_close() + window.hide()（进程驻留托盘，任务继续跑）
+  └─ closeToTray = false → 放行 → 窗口关闭 → Tauri 默认行为：全部窗口关闭即退出进程
+```
+
+开关值**每次关窗时实时读** `AppState.config`（保存后立即生效，无需重启）。
+
+### 6.4 自启动（`registry.rs`）
+
+- 键：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `PolyFetch`，REG_SZ：
+  `"<exe绝对路径>" --hidden`（带引号防路径空格；`--hidden` → 启动时 `std::env::args` 检测，setup 里隐藏主窗=托盘驻留启动）。dev 模式（`C:\ct\debug\polyfetch.exe`）同样可用（写的是 `current_exe()` 的绝对路径）。
+- `set_app_config` 副作用：开关变化时 set（幂等覆写）/ unset（缺值也算成功）；**写后读回校验一致才提交配置**，不一致/失败 → 保存报错。
+- 查询：`get_autostart()` 返回当前值（`None`=未注册；类型不符 REG_SZ 时返回空串标记，便于覆写修复）。
+
+### 6.5 pfdownload:// 协议关联（`registry.rs`）
+
+- 键树（`set_pfdownload_protocol`）：`HKCU\Software\Classes\pfdownload`，默认值 `URL:PolyFetch Protocol`、空 REG_SZ 值 `URL Protocol`（shell 派发标记）、`shell\open\command` 默认值 `"<exe>" "%1"`。
+  **实现注意**：`create_subkey`/`delete_subkey_all` 的路径相对**已打开的键**——必须在 `Software\Classes` 上用裸类名（`pfdownload`）操作；传 HKCU 全路径会嵌套出 `Classes\Software\Classes\…` 伪键（有回归测试守护）。
+- 唤起链路：OS shell 派发 → 新进程 `argv` 含 `pfdownload://<url-encoded-target>`（实测 ShellExecute 会在 URI 尾部追加一个字面 `/`——解析器剥离这个 shell 附加斜杠，生产者编码的 `%2F` 不受影响）→ `parse_pfdownload_arg` 严格解析（scheme 大小写不敏感；**单层**百分号解码，坏转义/非 http(s) 目标/控制字符/双层编码一律拒绝）→ 解码结果暂存 `AppState.pending_protocol_url` → 若非 `--hidden` 启动则顺带显示主窗 → webview 挂载后 `take_pending_protocol_url` 拉取 → 前端按「上次保存目录（localStorage）或 Rust 建议（下载目录）」直接 `create_task`，任务行走普通 GUI 行。
+- 解析器配套 `encode_pfdownload_uri`（RFC 3986 unreserved 集合外的字节全部转义），往返/非法输入/嵌套 URL 均有单测。
+
+### 6.6 测试与 E2E
+
+- 单测（`registry.rs` 7 项 + `lib.rs` 5 项）：注册表写→查→删往返（**测试专用名** `PolyFetchTest_Auto` / `pfdownload-test`，测前测后各清一次且互不交叉——并行测试下共享清扫会互删）；URI 编解码往返/拒绝/嵌套；AppConfig 三字段默认值/camelCase wire/legacy 缺键/落盘往返/不进 EngineConfig。
+- E2E `.e2e/e2e_sys.mjs`（CDP + 真实 shell 派发）：托盘链（默认值断言 → **真 WM_CLOSE 驱动关窗** → 进程存活 + 主窗句柄归零=托盘驻留）→ 设置往返（三开关翻转保存 → HKCU reg query 断言 → 重启读回 OFF/ON/ON + config.json 断言）→ **真协议唤起**（`Start-Process "pfdownload://…"` → OS 经注册类拉起 dev exe → range-server 命中增量 + 文件落 Downloads）→ 清理 + 注册表零残留核验（reg query 全部 NOT FOUND）。

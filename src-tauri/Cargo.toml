@@ -18,9 +18,14 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# tray-icon: system tray (TrayIconBuilder + menu); the crate itself is already
+# in the workspace lock as an optional tauri dep — the feature just compiles it.
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
+# HKCU registry access: autostart Run entry + pfdownload:// protocol class.
+# Community standard; already in the workspace lock as a transitive dep.
+winreg = "0.56"
 # bridge service (localhost HTTP for the browser extension; axum 0.8 is
 # already in the workspace lock via engine's dev-deps — no new crates beyond
 # what's cached, axum itself joins the runtime dep tree)

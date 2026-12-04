@@ -5,3 +5,16 @@ edition = "2021"
 description = "PolyFetch download engine: probe / chunker / scheduler / worker / persist"
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+axum = "0.8"
+bytes = "1"
+futures-util = "0.3"
+sha2 = "0.10"
+tempfile = "3"

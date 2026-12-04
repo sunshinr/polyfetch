@@ -69,6 +69,12 @@ pub(crate) struct TaskCore {
     pub token: Mutex<CancellationToken>,
     /// Workers signal this to trigger an out-of-band persist.
     pub persist_notify: Notify,
+    /// Serializes sidecar writes. `save_meta_now` can be invoked concurrently
+    /// (persist loop × pause/finalize/cancel on another thread); without this
+    /// lock two saves interleave on the same `.pfmeta.tmp` file and can
+    /// produce a corrupt sidecar (valid JSON prefix + trailing bytes) or a
+    /// spurious NotFound from the rename.
+    pub save_lock: Mutex<()>,
     pub progress_tx: broadcast::Sender<TaskProgress>,
     /// Workers currently holding a work item (claimed but not yet finished).
     pub active_workers: AtomicUsize,
@@ -317,8 +323,9 @@ pub(crate) fn build_meta(core: &TaskCore, chunks: &[Chunk]) -> TaskMeta {
     }
 }
 
-/// Snapshot the ledger to a sidecar (atomic write).
+/// Snapshot the ledger to a sidecar (atomic write, serialized per task).
 pub(crate) fn save_meta_now(core: &TaskCore) {
+    let _guard = core.save_lock.lock().unwrap();
     let meta = {
         let chunks = core.chunks.lock().unwrap();
         build_meta(core, &chunks)
@@ -443,6 +450,7 @@ pub(crate) mod test_support {
             status: Mutex::new(TaskStatus::Downloading),
             token: Mutex::new(CancellationToken::new()),
             persist_notify: Notify::new(),
+            save_lock: Mutex::new(()),
             progress_tx: tx,
             active_workers: AtomicUsize::new(0),
             pool_size: AtomicUsize::new(2),

@@ -74,6 +74,13 @@ pub(crate) async fn execute(core: &Arc<TaskCore>, item: &WorkItem) -> Outcome {
     let base = item.base_done();
 
     let mut request = core.client.get(&core.final_url);
+    // `TaskOptions::headers` ride at the request level (not the shared
+    // client): they override client-level defaults such as the engine
+    // User-Agent and stack freely with per-task proxies. Names/values were
+    // validated at task creation, so `.header()` cannot panic here.
+    for (k, v) in &core.options.headers {
+        request = request.header(k.as_str(), v.as_str());
+    }
     request = match item {
         WorkItem::Range { start, end, done, .. } => request.header(
             reqwest::header::RANGE,

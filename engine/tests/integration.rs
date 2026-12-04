@@ -228,6 +228,7 @@ fn opts(connections: usize, backoff_ms: u64) -> TaskOptions {
         retry_base_backoff_ms: backoff_ms,
         speed_limit_bps: None,
         proxy: None,
+        headers: Default::default(),
     }
 }
 

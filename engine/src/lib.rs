@@ -16,6 +16,7 @@
 //! limiting** (task bucket × global bucket on the disk-write path).
 
 pub mod chunker;
+pub mod media;
 pub mod persist;
 pub mod probe;
 pub mod rate_limit;
@@ -24,6 +25,12 @@ mod scheduler;
 mod worker;
 
 pub use chunker::{ChunkPlan, ChunkerConfig, PlanMode};
+pub use media::{
+    merge_tracks, parse_video, parse_video_json, ffprobe_path, clear_tool_cache, download_video,
+    download_video_with, find_ffmpeg, find_ffmpeg_with, find_yt_dlp, find_yt_dlp_with,
+    winget_ffmpeg_candidates, winget_yt_dlp_candidates, MediaTool, VideoFormat, VideoInfo,
+    VideoProgress, VideoRequest, VideoTask, VideoTaskStatus,
+};
 pub use persist::TaskMeta;
 pub use rate_limit::TokenBucket;
 pub use types::{
@@ -31,9 +38,10 @@ pub use types::{
     TaskStatus,
 };
 
+use media::VideoShared;
 use rate_limit::GlobalLimiter;
 use scheduler::TaskCore;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,6 +133,8 @@ pub(crate) struct GateShared {
     tasks: Mutex<HashMap<TaskId, Arc<TaskHandle>>>,
     /// FIFO of task ids whose status is `Waiting`.
     queue: Mutex<VecDeque<TaskId>>,
+    /// Media pipeline video tasks (engine::media orchestration registry).
+    pub(crate) videos: Mutex<HashMap<String, Arc<VideoShared>>>,
     slot: Arc<SlotGate>,
     config: std::sync::RwLock<EngineConfig>,
     global: Arc<GlobalLimiter>,
@@ -191,6 +201,20 @@ pub struct EngineHandle {
     client: reqwest::Client,
     shared: Arc<GateShared>,
     progress_tx: broadcast::Sender<TaskProgress>,
+    /// Dedicated channel for media-pipeline video events (task channel
+    /// payload stays `TaskProgress` so existing consumers are untouched).
+    video_tx: broadcast::Sender<VideoProgress>,
+}
+
+impl Clone for EngineHandle {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            shared: self.shared.clone(),
+            progress_tx: self.progress_tx.clone(),
+            video_tx: self.video_tx.clone(),
+        }
+    }
 }
 
 /// Build the task HTTP client; when `proxy` is set, reqwest intercepts all
@@ -206,6 +230,20 @@ pub(crate) fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, Engin
         builder = builder.proxy(reqwest::Proxy::all(p)?);
     }
     Ok(builder.build()?)
+}
+
+/// Validate custom request headers eagerly: reqwest panics on invalid
+/// names/values at request-build time, so reject them at task creation.
+pub(crate) fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), EngineError> {
+    for (k, v) in headers {
+        reqwest::header::HeaderName::try_from(k.as_str()).map_err(|e| {
+            EngineError::InvalidState(format!("invalid custom header name {k:?}: {e}"))
+        })?;
+        reqwest::header::HeaderValue::try_from(v.as_str()).map_err(|e| {
+            EngineError::InvalidState(format!("invalid custom header value for {k:?}: {e}"))
+        })?;
+    }
+    Ok(())
 }
 
 impl EngineHandle {
@@ -228,12 +266,14 @@ impl EngineHandle {
 
     pub fn with_client_and_config(client: reqwest::Client, config: EngineConfig) -> Self {
         let (progress_tx, _) = broadcast::channel(256);
+        let (video_tx, _) = broadcast::channel(256);
         let (freed_tx, freed_rx) = tokio::sync::mpsc::unbounded_channel();
         let global = Arc::new(GlobalLimiter::new(config.global_speed_limit_bps));
         let slot = Arc::new(SlotGate::new(config.max_concurrent_tasks, freed_tx));
         let shared = Arc::new(GateShared {
             tasks: Mutex::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
+            videos: Mutex::new(HashMap::new()),
             slot,
             config: std::sync::RwLock::new(config),
             global,
@@ -245,6 +285,7 @@ impl EngineHandle {
             client,
             shared,
             progress_tx,
+            video_tx,
         }
     }
 
@@ -298,11 +339,12 @@ impl EngineHandle {
     ) -> Result<TaskId, EngineError> {
         self.shared.ensure_dispatcher();
         let url = url.into();
+        validate_headers(&options.headers)?;
         let cfg_snapshot = self.shared.config.read().unwrap().clone();
         let proxy = options.proxy.clone().or(cfg_snapshot.default_proxy.clone());
         let task_client = build_client(proxy.as_deref())?;
 
-        let probed = probe::probe(&task_client, &url).await?;
+        let probed = probe::probe(&task_client, &url, &options.headers).await?;
         let effective_conn = options.effective_max_connections();
         let config = ChunkerConfig::new(effective_conn, options.min_chunk_size);
         let plan = chunker::plan(&probed, &config);
@@ -353,6 +395,7 @@ impl EngineHandle {
             status: Mutex::new(TaskStatus::Waiting),
             token: Mutex::new(CancellationToken::new()),
             persist_notify: tokio::sync::Notify::new(),
+            save_lock: Mutex::new(()),
             progress_tx: self.progress_tx.clone(),
             active_workers: AtomicUsize::new(0),
             pool_size: AtomicUsize::new(0),
@@ -435,7 +478,7 @@ impl EngineHandle {
         }
 
         // Consistency re-check: the remote resource must still match the ledger.
-        let fresh = probe::probe(&self.client, &core.final_url).await?;
+        let fresh = probe::probe(&self.client, &core.final_url, &core.options.headers).await?;
         let recorded = {
             let chunks = core.chunks.lock().unwrap();
             scheduler::build_meta(core, &chunks)
@@ -533,6 +576,7 @@ impl EngineHandle {
     pub async fn resume_from_meta(&self, meta_path: &Path) -> Result<TaskId, EngineError> {
         self.shared.ensure_dispatcher();
         let meta = TaskMeta::load(meta_path)?;
+        validate_headers(&meta.options.headers)?;
         let cfg_snapshot = self.shared.config.read().unwrap().clone();
         let proxy = meta
             .options
@@ -541,7 +585,7 @@ impl EngineHandle {
             .or(cfg_snapshot.default_proxy.clone());
         let task_client = build_client(proxy.as_deref())?;
 
-        let fresh = probe::probe(&task_client, &meta.url).await?;
+        let fresh = probe::probe(&task_client, &meta.url, &meta.options.headers).await?;
         persist::check_consistency(&meta, &fresh)?;
 
         let save_path = PathBuf::from(&meta.save_path);
@@ -602,6 +646,7 @@ impl EngineHandle {
             status: Mutex::new(TaskStatus::Waiting),
             token: Mutex::new(CancellationToken::new()),
             persist_notify: tokio::sync::Notify::new(),
+            save_lock: Mutex::new(()),
             progress_tx: self.progress_tx.clone(),
             active_workers: AtomicUsize::new(0),
             pool_size: AtomicUsize::new(0),
@@ -634,6 +679,56 @@ impl EngineHandle {
     /// Subscribe to progress frames (all tasks; frames carry `task_id`).
     pub fn subscribe(&self) -> broadcast::Receiver<TaskProgress> {
         self.progress_tx.subscribe()
+    }
+
+    /// Subscribe to media-pipeline video events ([`VideoProgress`], one
+    /// channel for every video task of this handle; frames carry
+    /// `video_task_id`). The plain [`Self::subscribe`] channel is unchanged.
+    pub fn subscribe_video(&self) -> broadcast::Receiver<VideoProgress> {
+        self.video_tx.subscribe()
+    }
+
+    /// Point-in-time snapshot of one video task's state machine position.
+    pub fn query_video_status(
+        &self,
+        video_task_id: &str,
+    ) -> Result<VideoTaskStatus, EngineError> {
+        let shared = self
+            .shared
+            .videos
+            .lock()
+            .unwrap()
+            .get(video_task_id)
+            .cloned()
+            .ok_or_else(|| EngineError::TaskNotFound(video_task_id.to_string()))?;
+        Ok(shared.status_snapshot())
+    }
+
+    /// Cancel a video task at any stage: cancels both track tasks, kills a
+    /// running yt-dlp/ffmpeg child and removes the temp dir + partial output.
+    /// The background orchestrator performs the cleanup asynchronously (this
+    /// call only arms the cancellation). No-op on already-terminal tasks.
+    pub fn cancel_video(&self, video_task_id: &str) -> Result<(), EngineError> {
+        let shared = self
+            .shared
+            .videos
+            .lock()
+            .unwrap()
+            .get(video_task_id)
+            .cloned()
+            .ok_or_else(|| EngineError::TaskNotFound(video_task_id.to_string()))?;
+        if !shared.status_snapshot().is_terminal() {
+            shared.token.cancel();
+        }
+        Ok(())
+    }
+
+    /// Absolute path of a task's download file (as created by `create_task`).
+    /// The media pipeline uses it to locate finished track files for the
+    /// ffmpeg merge; also handy for callers that need the on-disk artifact.
+    pub fn task_file_path(&self, task_id: &str) -> Result<PathBuf, EngineError> {
+        let handle = self.get(task_id)?;
+        Ok(handle.core.save_path.clone())
     }
 
     /// Point-in-time snapshot of one task's progress.

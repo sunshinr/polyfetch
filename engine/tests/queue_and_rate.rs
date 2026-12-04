@@ -307,6 +307,7 @@ fn topts(
         retry_base_backoff_ms: 500,
         speed_limit_bps,
         proxy,
+        headers: Default::default(),
     }
 }
 
@@ -319,6 +320,8 @@ fn config_with(
         global_speed_limit_bps: global,
         max_concurrent_tasks: max_tasks,
         default_proxy,
+        media_yt_dlp_path: None,
+        media_ffmpeg_path: None,
     }
 }
 
@@ -603,7 +606,16 @@ async fn pfmeta_options_snapshot_roundtrip_and_resume() {
     assert_eq!(engine.query_progress(&id).unwrap().status, TaskStatus::Paused);
 
     let meta_path = dir.path().join("pm.bin.pfmeta");
-    let meta = TaskMeta::load(&meta_path).unwrap();
+    let meta = match TaskMeta::load(&meta_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let raw = std::fs::read_to_string(&meta_path).unwrap_or_else(|_| "<unreadable>".into());
+            panic!(
+                "sidecar load failed: {e}\n--- raw sidecar ({} bytes) ---\n{raw}",
+                raw.len()
+            );
+        }
+    };
     assert_eq!(meta.options, options, "sidecar must snapshot TaskOptions");
 
     // Fresh engine rebuilds the run purely from the sidecar (options restored:

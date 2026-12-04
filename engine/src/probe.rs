@@ -24,15 +24,25 @@ use reqwest::header::{
     LAST_MODIFIED,
 };
 use reqwest::{Client, StatusCode};
+use std::collections::BTreeMap;
 
 /// Probe a URL and produce everything the chunker needs.
-pub async fn probe(client: &Client, url: &str) -> Result<ProbeResult, EngineError> {
-    match try_head(client, url).await {
+///
+/// `extra_headers` (from `TaskOptions::headers`) are applied to both the HEAD
+/// and the Range-GET request — video-site direct links typically require
+/// `Referer`/`User-Agent` before answering anything at all. Values are
+/// expected to be pre-validated by the caller (task creation).
+pub async fn probe(
+    client: &Client,
+    url: &str,
+    extra_headers: &BTreeMap<String, String>,
+) -> Result<ProbeResult, EngineError> {
+    match try_head(client, url, extra_headers).await {
         Ok(mut result) => {
             if !result.supports_range {
                 // HEAD did not advertise byte ranges: verify with a Range GET,
                 // some servers support ranges without advertising them.
-                if let Ok(verified) = try_range_get(client, url).await {
+                if let Ok(verified) = try_range_get(client, url, extra_headers).await {
                     result.supports_range = verified.supports_range;
                     if verified.content_length.is_some() {
                         result.content_length = verified.content_length;
@@ -41,13 +51,28 @@ pub async fn probe(client: &Client, url: &str) -> Result<ProbeResult, EngineErro
             }
             Ok(result)
         }
-        Err(_) => try_range_get(client, url).await,
+        Err(_) => try_range_get(client, url, extra_headers).await,
     }
 }
 
-async fn try_head(client: &Client, url: &str) -> Result<ProbeResult, EngineError> {
-    let resp = client
-        .head(url)
+/// Apply request-level custom headers (panics are impossible: callers
+/// validate names/values when the task is created).
+fn apply_extra_headers(
+    mut builder: reqwest::RequestBuilder,
+    extra: &BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    for (k, v) in extra {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    builder
+}
+
+async fn try_head(
+    client: &Client,
+    url: &str,
+    extra_headers: &BTreeMap<String, String>,
+) -> Result<ProbeResult, EngineError> {
+    let resp = apply_extra_headers(client.head(url), extra_headers)
         .send()
         .await
         .map_err(|e| EngineError::Network(format!("HEAD {url}: {e}")))?;
@@ -68,9 +93,12 @@ async fn try_head(client: &Client, url: &str) -> Result<ProbeResult, EngineError
     Ok(parts_from_headers(&final_url, &headers, supports_range, content_length))
 }
 
-async fn try_range_get(client: &Client, url: &str) -> Result<ProbeResult, EngineError> {
-    let resp = client
-        .get(url)
+async fn try_range_get(
+    client: &Client,
+    url: &str,
+    extra_headers: &BTreeMap<String, String>,
+) -> Result<ProbeResult, EngineError> {
+    let resp = apply_extra_headers(client.get(url), extra_headers)
         .header(reqwest::header::RANGE, "bytes=0-0")
         .send()
         .await

@@ -228,6 +228,10 @@ mod tests {
             retry_base_backoff_ms: 77,
             speed_limit_bps: Some(987_654),
             proxy: Some("socks5://127.0.0.1:1080".into()),
+            headers: std::collections::BTreeMap::from([
+                ("Referer".to_string(), "http://page.test/v".to_string()),
+                ("User-Agent".to_string(), "PfSnapshot/1".to_string()),
+            ]),
         };
         meta.save(&meta_path).unwrap();
         let loaded = TaskMeta::load(&meta_path).unwrap();

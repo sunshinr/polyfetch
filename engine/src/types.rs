@@ -1,6 +1,8 @@
 //! Public shared types for the PolyFetch download engine.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Stable identifier of a download task (opaque string).
@@ -32,6 +34,10 @@ pub enum EngineError {
     Json(#[from] serde_json::Error),
     #[error("unrecoverable: {0}")]
     Unrecoverable(String),
+    /// A required external tool (yt-dlp / ffmpeg) was not found — neither at
+    /// the configured path, on `PATH`, nor in the standard WinGet locations.
+    #[error("required tool not found: {0}")]
+    ToolMissing(String),
 }
 
 /// Result of the pre-download probe (probe.rs).
@@ -155,6 +161,13 @@ pub struct TaskOptions {
     /// `socks5h://` (reqwest intercepts all protocols). `None` = fall back to
     /// the engine's `default_proxy`, itself `None` = direct connection.
     pub proxy: Option<String>,
+    /// Custom HTTP request headers applied **at the request level** to this
+    /// task's probe and download requests (e.g. `Referer` / `User-Agent` /
+    /// `Cookie` — video-site direct links usually 403 without them).
+    /// Request-level values replace client-level defaults (such as the
+    /// engine `User-Agent`); combinable with `proxy`. Invalid header
+    /// names/values are rejected when the task is created.
+    pub headers: BTreeMap<String, String>,
 }
 
 impl Default for TaskOptions {
@@ -165,6 +178,7 @@ impl Default for TaskOptions {
             retry_base_backoff_ms: 500,
             speed_limit_bps: None,
             proxy: None,
+            headers: BTreeMap::new(),
         }
     }
 }
@@ -189,6 +203,14 @@ pub struct EngineConfig {
     pub max_concurrent_tasks: usize,
     /// Default proxy applied to tasks whose `TaskOptions::proxy` is `None`.
     pub default_proxy: Option<String>,
+    /// Explicit path to the yt-dlp executable used by the media pipeline
+    /// ([`crate::media`]). `None` = search `PATH`, then the standard WinGet
+    /// install locations. A configured path that does not exist is a hard
+    /// error (`EngineError::ToolMissing`), not a silent fallback.
+    pub media_yt_dlp_path: Option<PathBuf>,
+    /// Explicit path to the ffmpeg executable used by the media pipeline.
+    /// Same resolution rule as [`Self::media_yt_dlp_path`].
+    pub media_ffmpeg_path: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -197,6 +219,8 @@ impl Default for EngineConfig {
             global_speed_limit_bps: None,
             max_concurrent_tasks: 3,
             default_proxy: None,
+            media_yt_dlp_path: None,
+            media_ffmpeg_path: None,
         }
     }
 }

@@ -86,6 +86,9 @@ impl From<&AppConfig> for EngineConfig {
             global_speed_limit_bps: c.global_speed_limit_bps,
             max_concurrent_tasks: c.max_concurrent_tasks,
             default_proxy: c.default_proxy.clone(),
+            // Media-tool paths are engine-side configuration without an
+            // AppConfig mirror yet (engine defaults: None = PATH/WinGet).
+            ..Default::default()
         }
     }
 }

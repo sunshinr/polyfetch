@@ -16,7 +16,7 @@ polyfetch/
 │   └── src/lib.rs          # #[tauri::command] 注册与 Builder 装配
 ├── engine/                 # 下载引擎纯库 crate（不依赖 tauri / UI，可独立测试）
 │   ├── Cargo.toml
-│   └── src/lib.rs          # 当前占位 pub fn version() -> "0.1.0"
+│   └── src/                # probe / chunker / scheduler / worker / persist / rate_limit / types / media + lib.rs（EngineHandle 门面）
 └── docs/ARCHITECTURE.md    # 本文档
 ```
 
@@ -55,12 +55,12 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 
 | 文件 | 内容 |
 |---|---|
-| `types.rs` | `ProbeResult`、`Chunk`、`ChunkStatus{Pending,Running,Done,Failed{retry_count}}`、`TaskProgress`、`TaskStatus{Probing,Waiting,Downloading,Paused,Completed,Failed(String),Cancelled}`（serde snake_case，Waiting 序列化为 `"waiting"`）、`TaskOptions`（serde camelCase + default：`max_connections: Option<usize>`（None=8）、`min_chunk_size`、`retry_base_backoff_ms`、`speed_limit_bps: Option<u64>`（None/0=不限）、`proxy: Option<String>`（None=回退引擎默认代理））、`EngineConfig`（全局限速/并发数/默认代理）、`EngineError`（thiserror：Network/Io/Http/ResourceChanged/TaskNotFound/InvalidState/Json/Unrecoverable） |
-| `probe.rs` | `probe(client, url) -> ProbeResult`：先 HEAD（2xx），失败或未声明 `Accept-Ranges: bytes` 时 fallback `GET + Range: bytes=0-0`——206 → 支持 Range 且从 `Content-Range` 解析真实总长；200 → 服务器忽略 Range（立即丢弃响应体不断流）→ `supports_range=false`。文件名优先级：Content-Disposition（RFC 5987 `filename*` → 引号/裸 `filename`）→ URL path 尾段（去 query、percent-decode）→ `"download"`；`sanitize_windows_filename` 清洗 `< > : " / \ | ? *` 与控制字符、去尾点/空格、保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，大小写不敏感）加 `_` 前缀 |
+| `types.rs` | `ProbeResult`、`Chunk`、`ChunkStatus{Pending,Running,Done,Failed{retry_count}}`、`TaskProgress`、`TaskStatus{Probing,Waiting,Downloading,Paused,Completed,Failed(String),Cancelled}`（serde snake_case，Waiting 序列化为 `"waiting"`）、`TaskOptions`（serde camelCase + default：`max_connections: Option<usize>`（None=8）、`min_chunk_size`、`retry_base_backoff_ms`、`speed_limit_bps: Option<u64>`（None/0=不限）、`proxy: Option<String>`（None=回退引擎默认代理）、`headers: BTreeMap<String,String>`（请求级自定义头，§2.3））、`EngineConfig`（全局限速/并发数/默认代理/**media_yt_dlp_path / media_ffmpeg_path**（§2.3））、`EngineError`（thiserror：Network/Io/Http/ResourceChanged/TaskNotFound/InvalidState/Json/Unrecoverable/**ToolMissing**） |
+| `probe.rs` | `probe(client, url, headers) -> ProbeResult`（headers 为 `TaskOptions::headers`，probe 的 HEAD 与 Range-GET 都逐条携带）：先 HEAD（2xx），失败或未声明 `Accept-Ranges: bytes` 时 fallback `GET + Range: bytes=0-0`——206 → 支持 Range 且从 `Content-Range` 解析真实总长；200 → 服务器忽略 Range（立即丢弃响应体不断流）→ `supports_range=false`。文件名优先级：Content-Disposition（RFC 5987 `filename*` → 引号/裸 `filename`）→ URL path 尾段（去 query、percent-decode）→ `"download"`；`sanitize_windows_filename` 清洗 `< > : " / \ | ? *` 与控制字符、去尾点/空格、保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，大小写不敏感）加 `_` 前缀 |
 | `chunker.rs` | `plan(probe, cfg) -> ChunkPlan{mode: Parallel|SingleStream, chunks}`：不支持 Range / 长度未知 / 零长度 → 单流（`end = OPEN_END` 哨兵 = `u64::MAX-1`）；长度已知 → 段数 `min(max_connections, ceil(size/min_chunk))` 均分（余数分给前段），闭区间无缝覆盖 `[0, size-1]`。`ChunkerConfig::new` 将 max_connections clamp 到 1..=64（默认 8），min_chunk_size 默认 4 MiB |
 | `rate_limit.rs` | 两级令牌桶：`TokenBucket`（预约式实现——async Mutex 内懒补充（`rate×elapsed`，封顶 burst 1 MiB）后立即扣减，余额可为负（表示已发放未兑现的预约），返回需 sleep 的时长；不 busy-wait、无需 Notify 风暴；**空桶起步**（无免费突发），因此 n 字节 @ rate B/s 严格耗时 ≈ n/rate）；`GlobalLimiter`（`RwLock<Option<Arc<TokenBucket>>>`，运行时换桶，全任务共享） |
 | `scheduler.rs` | 任务中枢 `TaskCore`（chunk 账本 Mutex、status Mutex、当轮 `CancellationToken`、`Notify`、broadcast Sender、options 快照、task_bucket、global、slot）；`claim_next_work()` 原子认领；失败指数退避重试（`base × 2^(n-1)`，上限 30 s，最多 5 次重试，耗尽任务 `Failed`）；`spawn_workers / spawn_persist_loop(2s 或信号触发) / spawn_progress_loop(500ms 聚合广播)` |
-| `worker.rs` | `worker_loop`：claim → `GET Range: bytes={start+done}-{end}`（单流恢复用 `bytes={done}-`）→ `resp.chunk()` 流式写盘（tokio File seek + write_all，每块写前重读账本 `end` 适配割让收窄）；**写盘路径上每块先过两级令牌桶**（任务桶 × 全局桶，各 acquire 实际字节数，select 可被 run token 打断）；4xx(除 416)=不可重试、416=按账本修正（账本已满→Done，否则 Fatal）、5xx/传输层=可重试、收到 200 但期望 206 → Fatal（续传会损坏文件） |
+| `worker.rs` | `worker_loop`：claim → GET（先逐条携带 `TaskOptions::headers`，请求级覆盖 Client 级默认 UA）`Range: bytes={start+done}-{end}`（单流恢复用 `bytes={done}-`）→ `resp.chunk()` 流式写盘（tokio File seek + write_all，每块写前重读账本 `end` 适配割让收窄）；**写盘路径上每块先过两级令牌桶**（任务桶 × 全局桶，各 acquire 实际字节数，select 可被 run token 打断）；4xx(除 416)=不可重试、416=按账本修正（账本已满→Done，否则 Fatal）、5xx/传输层=可重试、收到 200 但期望 206 → Fatal（续传会损坏文件） |
 | `persist.rs` | `TaskMeta`（url/final_url/etag/last_modified/total/filename/save_path/created_at/single_stream/**options 快照**（serde default，旧 sidecar 无此字段可正常加载）/chunks[{start,end,done,status}]）；`save`：`<file>.pfmeta.tmp` 写入 + fsync → rename（与下载文件同目录）；`load`；`check_consistency(meta, probe)` 比对 ETag/Last-Modified/总长，不一致报 `ResourceChanged` |
 | `lib.rs` | `EngineHandle`：`new()`（默认配置）/`new_with_config(EngineConfig)`、`set_config()`（热更新：换全局桶、改并发闸门、改默认代理）、`create_task(url, save_dir, options)`（按任务构建代理 Client → probe → chunker → truncate+预分配 → persist → **admit_or_queue**）、`pause/resume/cancel(task_id)`、`query_progress(task_id)`、`subscribe() -> broadcast::Receiver<TaskProgress>`、`resume_from_meta(meta_path)`（含一致性校验 + options 快照重建；全 Done 账本直接落 Completed 终态）、`version()` |
 
@@ -98,9 +98,66 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 3. `2×` 阈值的意义：给原 worker 保留至少 `min_chunk_size` 的余量——远大于其单个在途网络块（≈64 KiB），配合"worker 每块写盘前重读账本 `end`、到达收缩边界即提前完成"的防御，被割区间保证未被写过、也绝不会被原 worker 越界覆盖。
 4. 失败重试由异步定时器在退避到期后把 `Failed{n} → Pending`（保留 `done_bytes`）；worker 空闲时以 150 ms 轮询等待新工作出现。
 
-**测试矩阵**（`cargo test -p engine` 全绿，69 项）：
+**测试矩阵**（`cargo test -p engine` 全绿；本节时期 69 项，媒体管线扩展后见 §2.3——当前共 95 项：64 单测 + 31 集成，另有 1 项 `#[ignore]` 真网络冒烟）：
 - 单测 56：chunker 组合（小文件/超大封顶/max_conn=1/不整除余数/不支持Range/长度未知/零长度/config clamp/无缝覆盖）、persist 写读往返 + 原子性（无 tmp 残留/覆盖写/路径约定/开区间往返/一致性 3 分支/**options 快照往返（含 socks5 代理）+ 旧版 sidecar 兼容**）、文件名清洗（非法字符/保留名带扩展名/尾点空格/路径成分/RFC5987 UTF-8/URL 尾段 percent-decode/无段 URL/percent 边界）、scheduler 认领原子性/不重复派发/割让阈值/割让不相交+账本排序无缝/退避曲线/退避重挂（paused time）/耗尽失败/Done-Fatal 终态、worker 416 两分支、**rate_limit 令牌桶速率数学（acquire n ≈ n/limit）/空桶起步/多 worker 共享单桶/空闲间隙补偿/GlobalLimiter 0=不限**、EngineHandle 冒烟 + **SlotGate 计数封顶/默认配置/TaskOptions serde wire 格式/TaskStatus "waiting" 序列化**。
 - 集成 13（`tests/integration.rs` 5 + `tests/queue_and_rate.rs` 8，axum 本地服务器 + xorshift 内存数据，零外网）：① 4 连接下载 + SHA-256 比对 + broadcast 终态帧；② 慢速端点下载中 pause（字节冻结校验）→ resume → SHA-256 一致；③ 服务器忽略 Range（200 全量）→ 单流降级成功；④ 服务器对前 2 次 Range 请求强制断连 → 退避重试后完成且 SHA-256 一致；⑤ Range 解析单测；⑥ **8 MiB @ 2 MiB/s 任务限速 → 耗时 ≥4 s 且 <8 s + SHA-256**；⑦ **全局 4 MiB/s × 任务 2 MiB/s → ≈2 MiB/s（≈4 s）；独立引擎仅全局 4 MiB/s → ≈2 s**（两级都过）；⑧ **测试内 ~100 行极简 HTTP 正向代理（绝对 URI 解析/改写 + keep-alive 多请求计数）→ 经代理下载成功；随后直连下载代理请求数增量为 0**；⑨ **socks5 Client 构建 + 死端口探测失败干净（feature 编译证明）+ 非法代理 URL 报错**；⑩ **.pfmeta options 快照往返（中途暂停 → resume_from_meta 快照重建续传完成 + 全 Done sidecar 直接终态）**；⑪ **队列闸门：4 任务/并发 3 → 第 4 个 Waiting，取消一个后 Waiting 自动转 Downloading，全部 SHA-256**；⑫ **暂停释放名额 → Waiting 任务起跑；饱和时 resume 排回 Waiting；再取消 → 起跑完成**；⑬ Range 解析单测（第二套）。
+
+### 2.3 引擎扩展（媒体管线：yt-dlp 解析 / 双轨编排 / ffmpeg 合并）
+
+模块：`engine/src/media.rs`（`pub mod media`），对 crate 外全公开，供 src-tauri 的 IPC 层（下一棒）对接。本节实现零改动 GUI 与 src-tauri——**唯一例外**：`From<&AppConfig> for EngineConfig` 是无 `..Default::default()` 的完整结构体字面量，`EngineConfig` 按规格新增 `media_yt_dlp_path / media_ffmpeg_path` 后必须补 `..Default::default()` 才能编译（一行机械修补，无任何 IPC/行为变更）。
+
+**外部工具发现**（`find_yt_dlp() / find_ffmpeg()`，async）：
+- 顺序：显式配置 `EngineConfig.media_yt_dlp_path / media_ffmpeg_path`（路径不存在 → `EngineError::ToolMissing`，**不静默回退**）→ `PATH` → Windows WinGet 标准落点通配（`%LOCALAPPDATA%\Microsoft\WinGet\Packages\yt-dlp.yt-dlp_*\yt-dlp.exe`、`Gyan.FFmpeg_*\ffmpeg-*\bin\ffmpeg.exe`；包目录按名升序、ffmpeg 版本目录按名**降序**取最新）→ 首个存在者。
+- 版本探测 `<tool> --version`（yt-dlp）/ `<tool> -version`（ffmpeg）10s 超时；**ffmpeg 只认 `-version`，`--version` 会被拒绝（Unrecognized option, exit 1）**——按工具选 flag。
+- 发现结果进程级缓存（`TOOL_CACHE`，key=工具名+路径，只缓存成功解析）；`clear_tool_cache()` 供测试/配置变更后重探。`ffprobe_path(ffmpeg)` 返回同目录 ffprobe（gyan 全量构建自带）。
+
+**解析契约**：`parse_video(yt_dlp_path, url, extra_args) -> Result<VideoInfo, EngineError>`
+- 命令：`yt-dlp -J --no-warnings <url> [extra_args...]`（tokio Command，`kill_on_drop(true)`，超时 120s，stdout 全量捕获；drop future 即杀子进程——取消友好）。
+- 输出解析（`parse_video_json`）：整段单 JSON（单视频；playlist 对象下钻到第一个带非空 `formats` 的 entry）→ 不行再逐行 JSON Lines 取第一个带 `formats` 键的行。**无 `formats` 键的对象一律不接受**（否则 `serde(default)` 会把 `{"id":...}` 吞成空 `VideoInfo`，污染多行选取）。
+- `VideoInfo{extractor, title, webpage_url, duration, formats: Vec<VideoFormat>}`；`VideoFormat{format_id, url, ext, vcodec, acodec, height, width, filesize, filesize_approx, tbr, protocol, http_headers: BTreeMap}` ——字段名与 yt-dlp JSON **原样一致（snake_case）**、全字段 `#[serde(default)]`、`http_headers: null` → 空 map（wire 格式 = yt-dlp JSON 本身，GUI 端 TS 类型照抄即可）。
+- 失败分类：二进制不存在 → `ToolMissing`；120s 超时 → `Unrecoverable("yt-dlp timed out …")`；退出码非 0 → `Unrecoverable("yt-dlp failed: <stderr 关键行>")`（优先 `ERROR` 行，如 *Unsupported URL*）；退出 0 但无可用 JSON → `Unrecoverable`（附 stderr 尾部）。
+- 选择辅助：`video_formats()/audio_formats()`（vcodec/acodec ≠ `"none"` 且 url 以 http 开头——manifest 排除）、`best_video()`（height↓ → tbr↓ → size↓）、`best_audio()`（tbr↓ → size↓）。
+
+**双轨编排**：`download_video(handle, url, save_dir, options)`（便捷封装：best 对 + 自动发现工具）与 `download_video_with(VideoRequest)`（全参数：yt-dlp/ffmpeg 显式路径、extra_args、video/audio_format_id、keep_temp）。
+- 流程：注册视频任务（`Parsing`，此刻起可 `cancel_video`，杀 yt-dlp）→ `parse_video` → 选格式 → **`create_task ×2`**：两轨落 `save_dir\.pfvideo\<video_task_id>\`，`TaskOptions.headers` 按 **用户 headers < format.http_headers < 自动 Referer=webpage_url（仅当缺失）** 合成——视频直链必需的 Referer/UA 由 yt-dlp 的 `http_headers` 自动带入 → 返回 `VideoTask`（此刻起后台编排器接管）。
+- 编排器（200ms 轮询 + 状态变化广播）：任一轨 `Failed/Cancelled` → cancel 另一轨、清临时目录、整体 `Failed`；双 `Completed` → 合并。
+- 合并：`ffmpeg -y -i <video> -i <audio> -c copy [-movflags +faststart] <out>`——免转码；`+faststart` 仅 `.mp4` 容器（它是 mov/mp4 muxer 私有选项）；容器规则：video 轨 `ext == "mp4"` → `save_dir\<title>.mp4`，否则 `.mkv`；title 经 `sanitize_windows_filename` 清洗（空则 `download`）；超时 600s、取消即杀 ffmpeg（kill_on_drop）。成功后删两轨临时目录（`keep_temp=true` 保留），广播 `Completed{path}`。
+- 状态机 `VideoTaskStatus`（serde snake_case）：
+
+  ```
+  Parsing ──cancel──▶ Cancelled
+     │ parse 失败 → Failed(msg)（Err 返回给调用方）
+     ▼
+  DownloadingTracks{video: TaskStatus, audio: TaskStatus}   ← 两轨 TaskStatus 快照实时映射
+     │ 任一轨 Failed/Cancelled → Failed(msg)（另一轨被 cancel、临时目录清理）
+     │ cancel → Cancelled（轨道取消、临时目录清理）
+     ▼ 双 Completed
+  Merging ──cancel──▶ Cancelled（杀 ffmpeg、清产物+临时目录）
+     │ 合并失败 → Failed(msg)
+     ▼
+  Completed{path}
+  ```
+  终态一次定型（`set_status` 守卫：终态后任何转换被拒）；`cancel_video` 幂等（终态后 no-op）。
+- 注册表：`GateShared.videos: Mutex<HashMap<String, Arc<VideoShared>>>`；`query_video_status(id)` 查询状态、`cancel_video(id)` 取消；`VideoTask{id, title, webpage_url, video_track_id, audio_track_id, temp_dir, output_path, keep_temp, status}` 为返回时快照。
+
+**事件模型（GUI 适配重点）**：
+- 任务进度通道**不变**：`subscribe() -> broadcast::Receiver<TaskProgress>`——src-tauri 的 `task-progress` 转发零改动。
+- 新增独立视频事件通道：`subscribe_video() -> broadcast::Receiver<VideoProgress>`；`VideoProgress{videoTaskId, title, status: VideoTaskStatus, videoTrackId?, audioTrackId?}`（camelCase；两轨 id 在 Parsing 阶段为 `null`，之后可用于直接读 `query_progress(track_id)` 拿双轨字节进度）。**未采用**“broadcast payload 改 `EngineEvent` 枚举”的方案——那会改变 `subscribe()` 的既有消费者（src-tauri 转发器）签名，与本轮 src-tauri 零改动约束冲突；GUI 下一棒只需新增订阅 `video-progress` 事件。
+- `EngineHandle::task_file_path(task_id) -> PathBuf`：任务落盘路径（媒体管线用它定位合并输入；GUI 亦可用于“打开所在文件”）。
+- `EngineError` 新增 `ToolMissing(String)`（src-tauri 仅 `e.to_string()`，无 exhaustive match 影响）。
+
+**headers 扩展（请求级自定义头）**：
+- `TaskOptions.headers: BTreeMap<String, String>`（serde default，camelCase 键名同为 `headers`；与 `proxy` 叠加互不影响）。应用在**请求层**：probe 的 HEAD / Range-GET 与 worker 的 GET 都逐条 `.header(k, v)`（共享 Client 不动）；request 级值覆盖 Client 级默认（如引擎 UA）。`create_task` / `resume_from_meta` 即校验 header 名/值（非法 → `InvalidState`，杜绝 reqwest 构建请求时 panic）。侧车快照自动携带 headers，续传保持。
+- 顺带修复预存竞态：`TaskCore.save_lock` 串行化 sidecar 写——并发 `save_meta_now`（persist 循环 × pause/finalize）曾在同一 `.pfmeta.tmp` 上 `File::create`+write 交错，偶发产出「合法 JSON 前缀 + 残尾」（trailing characters）或 rename NotFound。
+
+**测试矩阵**（`tests/media_pipeline.rs` 18 项：17 过 + 1 `#[ignore]` 真网络冒烟；fake yt-dlp = .cmd batch 桩 `type fixture.json`，媒体轨由真实 ffmpeg lavfi 生成）：
+- 解析：单 JSON 结构/最佳对选择、JSON Lines 取首个带 formats 行、playlist 下钻、业务错误（stderr `ERROR` 行透出）、非 JSON 分类、工具缺失 `ToolMissing`、无 formats 键对象拒绝。
+- 全链路：fake yt-dlp fixture（本地录制服务器端口内嵌）→ 双轨下载（真实 ≈8 MiB h264 轨 + ≈2 MiB aac 轨，字节数精确断言）→ `-c copy` 真合并 → ffprobe 校验恰 1 video + 1 audio 流 → 输出名 `Fake Video _Test_.mp4`（title 清洗）→ 临时目录删除 → 广播序列 Parsing→DownloadingTracks→Merging→Completed 全出现；逐请求断言 format `http_headers`（UA 覆盖）与自动 Referer 到达源站。
+- headers：probe+worker 每请求三头齐全 + SHA-256；headers×proxy 叠加（微型正向代理计数 + 源站头断言）；非法 header 名/值 create_task 即拒；serde wire 往返。
+- 发现：WinGet 通配命中真实安装、版本非空、配置路径缺失 → ToolMissing、ffprobe 同目录存在。
+- ffmpeg：lavfi testsrc(2s)+sine(2s) → `-c copy` 合并 → ffprobe 双流；ffmpeg 路径缺失 → ToolMissing。
+- 取消：下载中 `cancel_video` → Cancelled + 双轨 Cancelled + 临时目录/产物清理 + 幂等重入；显式格式选择（360p 生效、未知 id 干净报错）；音轨 404 → 整体 Failed + 存活轨被取消。
+- **B 站真实解析冒烟（`#[ignore]`，`cargo test -p engine --test media_pipeline -- --ignored --nocapture`）**：BV1GJ411x7h7 实测通过——title《【官方 MV】Never Gonna Give You Up - Rick Astley》、duration 212.4s、15 formats（12 video / 3 audio）、best video `30080` 1920×1080 mp4 ≈69.8 MB、best audio `30280` m4a ≈5.4 MB（真实 winget yt-dlp 2026.11.23，网络可达）。
 
 ## 3. IPC command 初步清单
 
@@ -151,3 +208,13 @@ pnpm tauri build     # 产物打包
 | `node .e2e/e2e_v2.mjs` | exit 0（GUI E2E 28/28：设置面板渲染 + 配置重置、队列 4 任务/并发 3 状态流转 + sha256、全局 1 MB/s 限速速度显示 ±30% + sha256） |
 | `node .e2e/e2e_drive.mjs` | exit 0（旧版 GUI E2E 回归 27/27 全绿） |
 | `pnpm tauri dev` | 窗口启动，页面显示 `PolyFetch 0.1.0 (engine 0.1.0)` |
+
+### 媒体管线迭代（本会话）
+
+| 命令 | 结果 |
+|---|---|
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo check --workspace --all-targets` | exit 0（无 warning） |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo test --workspace` | exit 0（**98 项全绿 + 1 项 `#[ignore]`**：engine 单测 64 + integration 5 + media_pipeline 17 + queue_and_rate 8 + src-tauri 4；连续两轮全绿） |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo test -p engine --test media_pipeline -- --ignored --nocapture` | exit 0（B 站 BV1GJ411x7h7 真实解析：15 formats / 1080p best video / m4a best audio，见 §2.3） |
+
+GUI E2E 与 `pnpm tauri dev` 未在本轮重跑（前端与 IPC 归下一棒；engine 侧改动经 98 项 Rust 测试覆盖）。

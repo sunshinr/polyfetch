@@ -2,7 +2,7 @@
 name = "engine"
 version = "0.1.0"
 edition = "2021"
-description = "PolyFetch download engine: probe / chunker / scheduler / worker / persist"
+description = "PolyFetch download engine: probe / chunker / scheduler / worker / persist / rate limit / media (yt-dlp + ffmpeg)"
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks"] }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PolyFetch 接管下载",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "把浏览器里的下载交给 PolyFetch（本地多线程断点续传下载器）——资源嗅探 + 右键接管 + 弹窗列表。",
   "permissions": ["contextMenus", "storage", "webRequest"],
   "host_permissions": ["<all_urls>"],

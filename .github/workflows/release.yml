@@ -1,0 +1,62 @@
+name: Release
+
+# 推送 v* 标签时触发：三平台构建（macOS Apple Silicon + macOS Intel + Windows），
+# tauri-action 自动创建 GitHub Release 并上传全部产物。
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest      # Apple Silicon (aarch64)
+            rust-target: aarch64-apple-darwin
+          - platform: macos-13          # Intel (x86_64)
+            rust-target: x86_64-apple-darwin
+          - platform: windows-latest    # Windows NSIS installer
+            rust-target: ''
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build & upload to GitHub Releases
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'PolyFetch ${{ github.ref_name }}'
+          releaseBody: 'PolyFetch — 多线程断点续传下载器（Tauri 2 + Rust 自研引擎）。本版包含：Windows 安装包（NSIS）、macOS dmg（Apple Silicon / Intel 双架构）。'
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.rust-target && format('--target {0}', matrix.rust-target) || '' }}

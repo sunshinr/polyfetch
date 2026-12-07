@@ -444,3 +444,14 @@ body {
   color: var(--text, inherit);
   font-variant-numeric: tabular-nums;
 }
+
+/* one-click system proxy detect: input + button share a row */
+.proxy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.proxy-row .input {
+  flex: 1;
+  min-width: 0;
+}

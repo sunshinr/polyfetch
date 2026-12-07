@@ -16,6 +16,7 @@
 //! limiting** (task bucket × global bucket on the disk-write path).
 
 pub mod chunker;
+mod netclassify;
 pub mod media;
 pub mod persist;
 pub mod probe;
@@ -391,6 +392,7 @@ impl EngineHandle {
             global: self.shared.global.clone(),
             slot: Some(self.shared.slot.clone()),
             chunks: Mutex::new(plan.chunks),
+            retry_counts: Mutex::new(HashMap::new()),
             // Provisional: `admit_or_queue` settles Downloading vs Waiting.
             status: Mutex::new(TaskStatus::Waiting),
             token: Mutex::new(CancellationToken::new()),
@@ -643,6 +645,7 @@ impl EngineHandle {
             global: self.shared.global.clone(),
             slot: Some(self.shared.slot.clone()),
             chunks: Mutex::new(chunks),
+            retry_counts: Mutex::new(HashMap::new()),
             status: Mutex::new(TaskStatus::Waiting),
             token: Mutex::new(CancellationToken::new()),
             persist_notify: tokio::sync::Notify::new(),

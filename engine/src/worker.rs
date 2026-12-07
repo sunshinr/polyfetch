@@ -8,6 +8,7 @@
 //! if the scheduler tail-split its chunk meanwhile, the worker stops at the
 //! narrowed boundary and finishes early.
 
+use crate::netclassify;
 use crate::scheduler::{
     claim_next_work, current_token, handle_outcome, Outcome, TaskCore, WorkItem, WORKER_IDLE_POLL,
 };
@@ -67,6 +68,22 @@ pub(crate) async fn worker_loop(core: Arc<TaskCore>) {
     }
 }
 
+/// Transport error → retryable message: Chinese classification
+/// (`netclassify::classify_transport_error`), existing `transport: {e}`
+/// format preserved for unknown kinds; the restricted-domain proxy hint is
+/// appended when the final URL host is frequently blocked (e.g. HuggingFace).
+fn transport_outcome(core: &TaskCore, e: &reqwest::Error) -> Outcome {
+    let msg = netclassify::classify_transport_error(e).unwrap_or_else(|| format!("transport: {e}"));
+    Outcome::Retryable(netclassify::attach_restricted_hint(&core.final_url, msg))
+}
+
+/// Body-read error → retryable message, same classification rules
+/// (body errors surface as reqwest decode errors → `响应解析失败`).
+fn body_outcome(core: &TaskCore, e: reqwest::Error) -> Outcome {
+    let msg = netclassify::classify_transport_error(&e).unwrap_or_else(|| format!("body read: {e}"));
+    Outcome::Retryable(netclassify::attach_restricted_hint(&core.final_url, msg))
+}
+
 /// Execute one claimed work item.
 pub(crate) async fn execute(core: &Arc<TaskCore>, item: &WorkItem) -> Outcome {
     let idx = item.chunk_index();
@@ -98,7 +115,7 @@ pub(crate) async fn execute(core: &Arc<TaskCore>, item: &WorkItem) -> Outcome {
 
     let mut response = match request.send().await {
         Ok(r) => r,
-        Err(e) => return Outcome::Retryable(format!("transport: {e}")),
+        Err(e) => return transport_outcome(core, &e),
     };
     let code = response.status().as_u16();
 
@@ -154,7 +171,7 @@ pub(crate) async fn execute(core: &Arc<TaskCore>, item: &WorkItem) -> Outcome {
         let block = match next_block {
             Ok(Some(b)) => b,
             Ok(None) => break, // EOF
-            Err(e) => return Outcome::Retryable(format!("body read: {e}")),
+            Err(e) => return body_outcome(core, e),
         };
 
         let mut buf: &[u8] = &block;

@@ -18,6 +18,7 @@
 //! `"download"`. The result is sanitized for Windows (illegal characters and
 //! reserved device names).
 
+use crate::netclassify;
 use crate::types::{EngineError, ProbeResult};
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
@@ -67,6 +68,18 @@ fn apply_extra_headers(
     builder
 }
 
+/// Transport error → user-facing [`EngineError::Network`] message:
+/// Chinese classification (`netclassify::classify_transport_error`), existing
+/// format preserved for unknown kinds, and the restricted-domain proxy hint
+/// appended when the URL host is one of the frequently-blocked domains.
+fn transport_error(op: &str, url: &str, e: reqwest::Error) -> EngineError {
+    let msg = netclassify::classify_transport_error(&e).unwrap_or_else(|| e.to_string());
+    EngineError::Network(netclassify::attach_restricted_hint(
+        url,
+        format!("{op} {url}: {msg}"),
+    ))
+}
+
 async fn try_head(
     client: &Client,
     url: &str,
@@ -75,7 +88,7 @@ async fn try_head(
     let resp = apply_extra_headers(client.head(url), extra_headers)
         .send()
         .await
-        .map_err(|e| EngineError::Network(format!("HEAD {url}: {e}")))?;
+        .map_err(|e| transport_error("HEAD", url, e))?;
     if !resp.status().is_success() {
         return Err(EngineError::Network(format!(
             "HEAD {url}: unexpected status {}",
@@ -102,7 +115,7 @@ async fn try_range_get(
         .header(reqwest::header::RANGE, "bytes=0-0")
         .send()
         .await
-        .map_err(|e| EngineError::Network(format!("GET+Range {url}: {e}")))?;
+        .map_err(|e| transport_error("GET+Range", url, e))?;
     if !resp.status().is_success() {
         return Err(EngineError::Network(format!(
             "GET+Range {url}: unexpected status {}",

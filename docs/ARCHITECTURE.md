@@ -99,7 +99,7 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 1. 优先派发 `Pending` chunk（`Pending → Running`）。
 2. 无 Pending 且池中存在空闲 worker（`active_workers < pool_size`）时，找剩余量最大的 `Running` chunk；若其剩余 ≥ `2 × min_chunk_size`（且非单流），从其**尾部**切出 `min_chunk_size` 宽的子块（账本追加新 chunk，原 chunk `end` 收缩），作为新 WorkItem 交给该 worker。
 3. `2×` 阈值的意义：给原 worker 保留至少 `min_chunk_size` 的余量——远大于其单个在途网络块（≈64 KiB），配合"worker 每块写盘前重读账本 `end`、到达收缩边界即提前完成"的防御，被割区间保证未被写过、也绝不会被原 worker 越界覆盖。
-4. 失败重试由异步定时器在退避到期后把 `Failed{n} → Pending`（保留 `done_bytes`）；worker 空闲时以 150 ms 轮询等待新工作出现。
+4. 失败重试由异步定时器在退避到期后把 `Failed{n} → Pending`（保留 `done_bytes`）；worker 空闲时以 150 ms 轮询等待新工作出现。**重试计数由 `TaskCore.retry_counts` 侧表承载**（§9.3）——账本状态在 `Pending → Running` 认领时会抹掉 `Failed{n}` 标记，计数不能从账本状态推断。
 
 **测试矩阵**（`cargo test -p engine` 全绿；本节时期 69 项，媒体管线扩展后见 §2.3——当前共 95 项：64 单测 + 31 集成，另有 1 项 `#[ignore]` 真网络冒烟）：
 - 单测 56：chunker 组合（小文件/超大封顶/max_conn=1/不整除余数/不支持Range/长度未知/零长度/config clamp/无缝覆盖）、persist 写读往返 + 原子性（无 tmp 残留/覆盖写/路径约定/开区间往返/一致性 3 分支/**options 快照往返（含 socks5 代理）+ 旧版 sidecar 兼容**）、文件名清洗（非法字符/保留名带扩展名/尾点空格/路径成分/RFC5987 UTF-8/URL 尾段 percent-decode/无段 URL/percent 边界）、scheduler 认领原子性/不重复派发/割让阈值/割让不相交+账本排序无缝/退避曲线/退避重挂（paused time）/耗尽失败/Done-Fatal 终态、worker 416 两分支、**rate_limit 令牌桶速率数学（acquire n ≈ n/limit）/空桶起步/多 worker 共享单桶/空闲间隙补偿/GlobalLimiter 0=不限**、EngineHandle 冒烟 + **SlotGate 计数封顶/默认配置/TaskOptions serde wire 格式/TaskStatus "waiting" 序列化**。
@@ -383,3 +383,56 @@ CloseRequested（点 X / WM_CLOSE / 脚本 window.close()）
 | 残留总核验 | Run 键 / 协议键 / Uninstall 键 / 进程 / 目录全零 | PASS（清理后回到无安装状态） |
 | `cargo test --workspace` | 156 passed / 0 failed / 2 ignored（收集 158，与基线集合一致） | PASS |
 | `pnpm build` | exit 0 | PASS |
+
+## 9. 网络错误分类与系统代理检测（engine/src/netclassify.rs + src-tauri/src/sysproxy.rs）
+
+背景：真实用户下载 huggingface.co 模型报 `error sending request`——reqwest 引擎不读 Windows 系统代理（WinINET），直连 HF 被网络环境拦截（用户侧有 127.0.0.1:7897 本地代理且系统代理已启用）。两个产品缺陷一起修：①设置面板一键检测系统代理 ②网络错误分类增强（中文可操作文案 + 受限域代理提示）。
+
+### 9.1 错误分类（`engine/src/netclassify.rs`，私有模块）
+
+**映射表**（`classify_transport_error(&reqwest::Error) -> Option<String>`，未命中类别返回 `None`，调用方保留原有英文格式——现有分类不受影响）：
+
+| reqwest 谓词 | 用户可见文案 |
+|---|---|
+| `is_connect()` | `连接失败（目标不可达）` |
+| `is_timeout()` | `请求超时` |
+| `is_decode()` | `响应解析失败` |
+| 其它 | 不映射，沿用原格式 |
+
+- 详情拼接：`deepest_source_text()` 沿 `error.source()` 链走到最底层，把最底层 io 错误文本（OS 错误码 / DNS 报错）以 `：` 拼在分类后（如 `连接失败（目标不可达）：由于目标计算机积极拒绝，无法连接。 (os error 10061)`）。
+- 接入点：`probe.rs::transport_error`（`HEAD` / `GET+Range` 传输错误 → `EngineError::Network`）、`worker.rs::transport_outcome`（send 失败）与 `worker.rs::body_outcome`（`response.chunk()` 失败）。
+- **受限域提示**：`is_restricted_domain(host)` 命中 `huggingface.co` / `hf.co` / 其全部子域（含 `cdn-lfs.huggingface.co`、`cdn-lfs.hf.co`；大小写不敏感、容忍尾点）时，错误 message 末尾追加提示：`该域名可能被当前网络环境拦截：已配置代理时请确认代理可用；未配置请在设置中填入代理地址（如 http://127.0.0.1:7897）`。host 从最终 URL 手写提取（`host_of`：剥 scheme/userinfo/端口，IPv6 保留方括号），避免为提示文案引入 `url` 依赖。`EngineError::Network(String)` 的枚举结构不变——提示只写入 message 层（契约见 types.rs 的文档注释）。
+- 消息落点：probe 失败 → `create_task` IPC 错误（GUI error-line）；worker 重试耗尽 → `TaskStatus::Failed` 文案（任务行 badge title）。两处用户可见文案都含中文分类。
+- 单测：死端口 127.0.0.1:1 断言含"连接失败"；`nonexistent.invalid` DNS 失败断言含"连接失败"；受限域命中/不命中矩阵；`host_of` 提取矩阵；提示只在受限域 URL 上附加；source 链取底（静态 fixture 链）。
+
+### 9.2 重试计数侧表（既有 bug 修复，`scheduler.rs`）
+
+原实现从账本 chunk 状态推断 retry_count，但 `claim_next_work` 把 `Pending → Running` 时会抹掉 `Failed { retry_count }` 标记——于是 `handle_outcome` 读到 `Running` 把计数归零，**origin 永久死亡时 chunk 无限重试、任务永不 Failed**（既有 157 项测试无人覆盖该场景）。修复：`TaskCore` 新增 `retry_counts: Mutex<HashMap<usize, u32>>` 侧表作为权威计数（Done 时清项；恢复任务回退读侧车 `Failed{n}`）。`tests/retry_exhaustion.rs` 固化回归：杀 origin → 重试按 0.5/1/2/4/8 s 退避耗尽 → `Failed("chunk N exhausted 5 retries: 连接失败（目标不可达）：…")`。
+
+### 9.3 系统代理检测（`src-tauri/src/sysproxy.rs`，只读模块）
+
+**只读约束（硬）**：绝不写 WinINET 键；生产读取只用 `KEY_QUERY_VALUE` 打开 HKCU；读取入口可注入（`read_settings_from(hive, path)`），单测跑在专用一次性键 `HKCU\Software\Classes\pfproxy-test\Internet Settings` 上（测毕整树删除），**从不触碰真实 Internet Settings 键**；真实键覆盖由 `#[ignore]` 冒烟测试（`real_wininet_readonly_smoke`）手动执行。
+
+**读取与判定**：`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 读 `ProxyEnable`（REG_DWORD，≠0 = 启用）与 `ProxyServer`（REG_SZ）。`ProxyEnable` 缺失/为 0 → `{enabled:false, proxy:null}`；启用但无可用 ProxyServer（含仅 `<local>`）→ `{enabled:true, proxy:null}`。
+
+**ProxyServer 三种格式解析（`parse_proxy_server`）**：
+
+| 格式 | 规则 |
+|---|---|
+| 整体 `host:port` | 直接取；可能带 `;<local>` 排除段（忽略 `<local>` 段，取首个可用候选） |
+| 分段 `http=h:p;https=h:p;ftp=h:p;socks=h:p` | 按 key 优先级 https → http → socks → 其它取段；空值/`<local>` 段跳过；无可用段 → None |
+| 仅 `<local>`（无任何 host） | 返回 None（enabled 仍为 true） |
+
+- 规范化输出 `http://host:port`：无端口时段默认端口——https 段 443、其余 80（防御，两种形态正常都带端口）；带 scheme 前缀的值剥 scheme 后照常处理；IPv6 字面量保留方括号。
+- IPC：`get_system_proxy()` → `{enabled: bool, proxy: Option<String>}`（camelCase wire），注册进 `invoke_handler`。
+- GUI：设置面板代理输入框右侧新增「检测系统代理」按钮（`data-testid="btn-detect-proxy"`）：检测命中 → 填入代理输入框 + toast `已检测到系统代理，点保存生效`（复用 `settings-saved` 消息位）→ 用户按「保存设置」生效；未命中 → toast `未检测到系统代理`。检测只读、保存才写配置。
+- 单测矩阵：整体/分段/仅 `<local>`/空值/IPv6/无端口默认端口/ProxyEnable 决策层（禁用/启用+有值/启用+`<local>`/启用+无值/值缺失）；注册表往返只在测试专用键上做。
+
+### 9.4 验收与 E2E（`.e2e/e2e_proxy.mjs`，CDP 驱动，19 断言）
+
+1. 一键检测：设置面板点 `btn-detect-proxy` → 代理输入框被填入 `http://127.0.0.1:7897`（本机真实 WinINET 值）+ toast 断言 → 保存生效。
+2. 代理生效端到端：内联 ~120 行 Node 极简 HTTP 正向代理（绝对 URI 解析/改写 + 每请求计数，镜像 `queue_and_rate.rs` 的 Rust 版）→ `default_proxy` 指向它 → 4 MiB 下载 Completed + SHA-256 一致 + **代理请求计数 > 0**（流量走代理的证据，实测 requests=2：HEAD 探测 + Range GET）。
+3. 失败分类：下载中杀 origin（维护 socket 集合逐个 destroy + 关监听，不依赖 `closeAllConnections`）→ 任务 Failed，badge title 断言含 `连接失败`；死端口 `http://127.0.0.1:1/x.bin` → error-line 断言含 `连接失败（目标不可达）`。受限域提示文案由引擎单测覆盖（E2E 不打真实 HF）。
+4. 收尾复位配置 + 删产物 + 杀 dev。
+
+**回归统计（本节实测）**：`cargo test --workspace` 169 passed / 0 failed（70 engine 单测 + 5 integration + 17 media + 8 queue_and_rate + 1 retry_exhaustion + 68 polyfetch，含 netclassify 6 + sysproxy 5 新单测）；七套 E2E 全绿：drive 27、v2 28、media 38、bridge 29、sys 34、upd 24（基线集合一致）+ proxy 19。

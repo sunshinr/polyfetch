@@ -616,6 +616,26 @@ function App() {
     setUrl("");
   }
 
+  /** One-click system proxy detection (WinINET, read-only IPC). On a hit the
+   * proxy input is pre-filled; the user still presses 保存设置 to apply. */
+  async function detectSystemProxy() {
+    setError(null);
+    setSettingsMsg(null);
+    try {
+      const r = await invoke<{ enabled: boolean; proxy: string | null }>(
+        "get_system_proxy",
+      );
+      if (r.proxy) {
+        setSetProxy(r.proxy);
+        setSettingsMsg("已检测到系统代理，点保存生效");
+      } else {
+        setSettingsMsg("未检测到系统代理");
+      }
+    } catch (e) {
+      setError(`检测系统代理失败: ${String(e)}`);
+    }
+  }
+
   async function saveSettings() {
     setError(null);
     setSettingsMsg(null);
@@ -916,14 +936,23 @@ function App() {
           </label>
           <label className="field">
             <span>代理地址（空=直连）</span>
-            <input
-              data-testid="set-proxy"
-              className="input"
-              type="text"
-              placeholder="http://… 或 socks5://…"
-              value={setProxy}
-              onChange={(e) => setSetProxy(e.target.value)}
-            />
+            <div className="proxy-row">
+              <input
+                data-testid="set-proxy"
+                className="input"
+                type="text"
+                placeholder="http://… 或 socks5://…"
+                value={setProxy}
+                onChange={(e) => setSetProxy(e.target.value)}
+              />
+              <button
+                data-testid="btn-detect-proxy"
+                className="btn"
+                onClick={detectSystemProxy}
+              >
+                检测系统代理
+              </button>
+            </div>
           </label>
           <p className="settings-heading">工具路径（高级）</p>
           <label className="field">

@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 mod bridge;
 mod registry;
+mod sysproxy;
 mod updater;
 
 /// Shared application state: one engine handle serves every task, plus the
@@ -347,6 +348,28 @@ fn query_video_status(
 #[tauri::command]
 fn get_app_config(state: State<'_, AppState>) -> AppConfig {
     state.config.lock().unwrap().clone()
+}
+
+/// One-click "detect system proxy" answer for the settings panel: reads the
+/// current user's WinINET settings (READ-ONLY — this never writes any
+/// registry value) and normalizes ProxyServer into a `http://host:port` the
+/// engine accepts. `proxy: None` (also when enabled but `<local>`-only) means
+/// "nothing usable detected" — the GUI toasts accordingly.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemProxyDto {
+    pub enabled: bool,
+    pub proxy: Option<String>,
+}
+
+/// Read-only detection of the Windows system proxy (WinINET, HKCU).
+#[tauri::command]
+fn get_system_proxy() -> Result<SystemProxyDto, String> {
+    let status = sysproxy::get_system_proxy()?;
+    Ok(SystemProxyDto {
+        enabled: status.enabled,
+        proxy: status.proxy,
+    })
 }
 
 /// Persist application settings: updates the in-memory mirror, live-updates
@@ -747,6 +770,7 @@ pub fn run() {
             query_video_status,
             get_app_config,
             set_app_config,
+            get_system_proxy,
             take_pending_protocol_url,
             yt_dlp_current_version,
             check_yt_dlp_update,

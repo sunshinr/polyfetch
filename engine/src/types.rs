@@ -13,6 +13,16 @@ pub type TaskId = String;
 pub const OPEN_END: u64 = u64::MAX - 1;
 
 /// All engine failures, classified so the scheduler / IPC layer can react.
+///
+/// Message contract for [`EngineError::Network`] (user-visible layer, see
+/// `netclassify` + docs/ARCHITECTURE.md §9):
+/// - reqwest transport errors are classified into Chinese text
+///   (`连接失败（目标不可达）` / `请求超时` / `响应解析失败`) with the deepest
+///   io error of the source chain appended as detail; unknown kinds keep the
+///   previous plain-reqwest format;
+/// - when the final URL host belongs to the restricted domains
+///   (huggingface.co / hf.co / their subdomains, incl. cdn-lfs.huggingface.co),
+///   a proxy-setup hint is appended to the message (netclassify::RESTRICTED_HINT).
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("network error: {0}")]

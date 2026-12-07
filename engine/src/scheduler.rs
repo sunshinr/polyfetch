@@ -20,6 +20,7 @@ use crate::chunker::ChunkerConfig;
 use crate::persist::{PersistChunk, TaskMeta};
 use crate::rate_limit::GlobalLimiter;
 use crate::types::{Chunk, ChunkStatus, TaskId, TaskOptions, TaskProgress, TaskStatus};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,6 +65,14 @@ pub(crate) struct TaskCore {
     pub slot: Option<Arc<crate::SlotGate>>,
     /// Chunk ledger; short critical sections only.
     pub chunks: Mutex<Vec<Chunk>>,
+    /// Retry counts per chunk index. The chunk ledger alone cannot carry the
+    /// count across a retry hop: `claim_next_work` flips Pending → Running
+    /// (wiping the `Failed { retry_count }` marker), so `handle_outcome` would
+    /// read `Running` and reset the counter to 1 forever — a permanently dead
+    /// origin would then retry the chunk infinitely instead of failing the
+    /// task. The side table is the authoritative counter between attempts;
+    /// a resumed task falls back to the sidecar's `Failed { retry_count }`.
+    pub retry_counts: Mutex<HashMap<usize, u32>>,
     pub status: Mutex<TaskStatus>,
     /// Token of the *current* run; replaced on every resume.
     pub token: Mutex<CancellationToken>,
@@ -207,6 +216,10 @@ pub(crate) async fn handle_outcome(core: &Arc<TaskCore>, item: WorkItem, outcome
                 }
                 chunks.iter().all(|c| c.is_done())
             };
+            core.retry_counts
+                .lock()
+                .unwrap()
+                .remove(&item.chunk_index());
             core.persist_notify.notify_one();
             if all_done {
                 finalize(core, TaskStatus::Completed);
@@ -216,10 +229,23 @@ pub(crate) async fn handle_outcome(core: &Arc<TaskCore>, item: WorkItem, outcome
             let exhausted = {
                 let mut chunks = core.chunks.lock().unwrap();
                 let c = &mut chunks[item.chunk_index()];
-                let retry_count = match c.status {
-                    ChunkStatus::Failed { retry_count } => retry_count,
-                    _ => 0,
-                } + 1;
+                // Claim flipped the marker to Running, so the authoritative
+                // count lives in the side table; fall back to the ledger's
+                // Failed marker only when the table has no entry (fresh
+                // failure of a resumed chunk).
+                let mut counts = core.retry_counts.lock().unwrap();
+                let retry_count = {
+                    let from_ledger = match c.status {
+                        ChunkStatus::Failed { retry_count } => retry_count,
+                        _ => 0,
+                    };
+                    counts
+                        .get(&item.chunk_index())
+                        .copied()
+                        .unwrap_or(from_ledger)
+                        + 1
+                };
+                counts.insert(item.chunk_index(), retry_count);
                 c.status = ChunkStatus::Failed { retry_count };
                 retry_count > MAX_RETRIES
             };
@@ -447,6 +473,7 @@ pub(crate) mod test_support {
             global: Arc::new(GlobalLimiter::new(None)),
             slot: None,
             chunks: Mutex::new(chunks),
+            retry_counts: Mutex::new(HashMap::new()),
             status: Mutex::new(TaskStatus::Downloading),
             token: Mutex::new(CancellationToken::new()),
             persist_notify: Notify::new(),

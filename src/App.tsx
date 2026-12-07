@@ -36,6 +36,45 @@ interface AppConfigDto {
   closeToTray: boolean;
   launchOnStartup: boolean;
   registerProtocol: boolean;
+  /** Advanced: app self-update manifest URL; null = disabled. */
+  updateManifestUrl: string | null;
+  /** INTERNAL (E2E/tests only, not shown in the UI): yt-dlp updater base URL
+   * override; null = production GitHub endpoints. Preserved transparently on
+   * save so test injections survive GUI saves. */
+  updaterBaseUrl?: string | null;
+}
+
+/* ---------- updater DTOs (src-tauri/src/updater.rs wire formats) ---------- */
+
+/** Answer of `yt_dlp_current_version` (local probe, no network). */
+interface YtDlpToolDto {
+  path: string;
+  version: string;
+}
+
+/** Answer of `check_yt_dlp_update` (latest null = network failure). */
+interface YtDlpUpdateStatusDto {
+  current: string | null;
+  path: string | null;
+  latest: string | null;
+  updateAvailable: boolean;
+  error: string | null;
+}
+
+/** Answer of `update_yt_dlp`. */
+interface YtDlpUpdateResultDto {
+  newVersion: string;
+}
+
+/** Answer of `check_app_update`. */
+interface AppUpdateStatusDto {
+  configured: boolean;
+  current: string;
+  latest: string | null;
+  updateAvailable: boolean;
+  downloadUrl: string | null;
+  notes: string | null;
+  error: string | null;
 }
 
 /** Mirrors engine TaskOptions (camelCase serde wire format). */
@@ -350,6 +389,19 @@ function App() {
   // Engine-side concurrency value returned by get_app_config (kept and sent
   // back unchanged on save; the UI does not expose it).
   const engineMaxTasks = useRef<number>(3);
+  // Internal updater base URL override (E2E/tests injection only; the UI does
+  // not expose it) — kept and sent back unchanged on save.
+  const updaterBaseRef = useRef<string | null>(null);
+  /* ----- updater section state (「更新」) ----- */
+  const [updYtdlpVer, setUpdYtdlpVer] = useState("");
+  const [updYtdlpBusy, setUpdYtdlpBusy] = useState(false);
+  const [updYtdlpUpdating, setUpdYtdlpUpdating] = useState(false);
+  const [updYtdlpMsg, setUpdYtdlpMsg] = useState<string | null>(null);
+  const [updYtdlpLatest, setUpdYtdlpLatest] = useState<string | null>(null);
+  const [setUpdManifest, setSetUpdManifest] = useState("");
+  const [updAppBusy, setUpdAppBusy] = useState(false);
+  const [updAppMsg, setUpdAppMsg] = useState<string | null>(null);
+  const [updAppUrl, setUpdAppUrl] = useState<string | null>(null);
   const tasksRef = useRef<TaskRow[]>([]);
   tasksRef.current = tasks;
 
@@ -416,6 +468,8 @@ function App() {
         setSetCloseToTray(c.closeToTray);
         setSetLaunchOnStartup(c.launchOnStartup);
         setSetRegisterProtocol(c.registerProtocol);
+        setSetUpdManifest(c.updateManifestUrl ?? "");
+        updaterBaseRef.current = c.updaterBaseUrl ?? null;
       })
       .catch(() => {});
   }, []);
@@ -512,6 +566,15 @@ function App() {
     localStorage.setItem(SAVE_DIR_KEY, saveDir);
   }, [saveDir]);
 
+  // Refresh the local yt-dlp version display each time the settings panel
+  // opens (and after a successful self-update). Local probe only, no network.
+  useEffect(() => {
+    if (!showSettings) return;
+    invoke<YtDlpToolDto>("yt_dlp_current_version")
+      .then((t) => setUpdYtdlpVer(t.version || "未知"))
+      .catch(() => setUpdYtdlpVer("未找到 yt-dlp"));
+  }, [showSettings]);
+
   async function pickDir() {
     const sel = await open({
       directory: true,
@@ -574,6 +637,8 @@ function App() {
         closeToTray: setCloseToTray,
         launchOnStartup: setLaunchOnStartup,
         registerProtocol: setRegisterProtocol,
+        updateManifestUrl: setUpdManifest.trim() ? setUpdManifest.trim() : null,
+        updaterBaseUrl: updaterBaseRef.current ?? null,
       };
       await invoke<AppConfigDto>("set_app_config", { config: stored });
       localStorage.setItem(
@@ -702,6 +767,80 @@ function App() {
     setVError(null);
     invoke<void>("cancel_video", { videoTaskId: id }).catch((e) =>
       setVError(`cancel_video: ${String(e)}`),
+    );
+  }
+
+  /* ----- updater handlers (「更新」分区，docs/UPDATER.md) ----- */
+
+  async function handleYtdlpCheck() {
+    setUpdYtdlpBusy(true);
+    setUpdYtdlpMsg(null);
+    setUpdYtdlpLatest(null);
+    try {
+      const s = await invoke<YtDlpUpdateStatusDto>("check_yt_dlp_update");
+      if (s.error) {
+        // 温和失败：网络不可达/限流只是提示，不是错误弹窗
+        setUpdYtdlpMsg(`检查失败：${s.error}`);
+      } else if (s.updateAvailable && s.latest) {
+        setUpdYtdlpLatest(s.latest);
+        setUpdYtdlpMsg(`发现新版本 ${s.latest}（当前 ${s.current ?? "?"}）`);
+      } else {
+        setUpdYtdlpMsg(`已是最新（${s.current ?? s.latest ?? "?"}）`);
+      }
+    } catch (e) {
+      setUpdYtdlpMsg(`检查失败：${String(e)}`);
+    } finally {
+      setUpdYtdlpBusy(false);
+    }
+  }
+
+  async function handleYtdlpUpdate() {
+    if (!updYtdlpLatest || updYtdlpUpdating) return;
+    setUpdYtdlpUpdating(true);
+    setUpdYtdlpMsg("正在下载并校验更新（sha256）…");
+    try {
+      const r = await invoke<YtDlpUpdateResultDto>("update_yt_dlp");
+      setUpdYtdlpMsg(`更新完成，当前版本 ${r.newVersion}`);
+      // 刷新本地版本显示（工具缓存已在 Rust 侧清除，这里重新探测）
+      const cur = await invoke<YtDlpToolDto>("yt_dlp_current_version").catch(
+        () => null,
+      );
+      if (cur) setUpdYtdlpVer(cur.version || "未知");
+    } catch (e) {
+      setUpdYtdlpMsg(`更新失败：${String(e)}`);
+    } finally {
+      setUpdYtdlpUpdating(false);
+      setUpdYtdlpLatest(null);
+    }
+  }
+
+  async function handleAppCheck() {
+    setUpdAppBusy(true);
+    setUpdAppMsg(null);
+    setUpdAppUrl(null);
+    try {
+      const s = await invoke<AppUpdateStatusDto>("check_app_update");
+      if (!s.configured) {
+        setUpdAppMsg("未配置更新清单地址（在下方填入 manifest URL 并保存后可检查）");
+      } else if (s.error) {
+        setUpdAppMsg(`检查失败：${s.error}`);
+      } else if (s.updateAvailable && s.latest) {
+        setUpdAppMsg(`新版本 v${s.latest} 可用（当前 v${s.current}）`);
+        setUpdAppUrl(s.downloadUrl);
+      } else {
+        setUpdAppMsg(`已是最新（v${s.current}）`);
+      }
+    } catch (e) {
+      setUpdAppMsg(`检查失败：${String(e)}`);
+    } finally {
+      setUpdAppBusy(false);
+    }
+  }
+
+  function openAppDownloadPage() {
+    if (!updAppUrl) return;
+    invoke<void>("open_app_update_url", { url: updAppUrl }).catch((e) =>
+      setUpdAppMsg(`打开下载页失败：${String(e)}`),
     );
   }
 
@@ -859,6 +998,79 @@ function App() {
             />
             <span>注册 pfdownload:// 协议（浏览器/网页可唤起 PolyFetch 下载）</span>
           </label>
+          <p className="settings-heading">更新</p>
+          <label className="field">
+            <span>yt-dlp 当前版本</span>
+            <div className="upd-row">
+              <span className="upd-version" data-testid="upd-ytdlp-version">
+                {updYtdlpVer || "检测中…"}
+              </span>
+              <button
+                data-testid="upd-ytdlp-check"
+                className="btn small"
+                disabled={updYtdlpBusy || updYtdlpUpdating}
+                onClick={handleYtdlpCheck}
+              >
+                {updYtdlpBusy ? "检查中…" : "检查更新"}
+              </button>
+            </div>
+          </label>
+          {updYtdlpMsg && (
+            <p className="saved" data-testid="upd-ytdlp-msg">
+              {updYtdlpMsg}
+            </p>
+          )}
+          {updYtdlpUpdating && (
+            <p className="saved" data-testid="upd-ytdlp-status">
+              正在下载并校验更新（sha256）…请勿关闭应用
+            </p>
+          )}
+          {updYtdlpLatest && !updYtdlpUpdating && (
+            <div className="settings-actions">
+              <button
+                data-testid="upd-ytdlp-update"
+                className="btn primary"
+                onClick={handleYtdlpUpdate}
+              >
+                立即更新
+              </button>
+            </div>
+          )}
+          <label className="field">
+            <span>应用更新清单地址（高级，空=禁用；JSON {`{version, notes?, url?, sha256?}`}）</span>
+            <input
+              data-testid="upd-manifest-url"
+              className="input"
+              type="text"
+              placeholder="https://example.com/polyfetch-manifest.json"
+              value={setUpdManifest}
+              onChange={(e) => setSetUpdManifest(e.target.value)}
+            />
+          </label>
+          <div className="upd-row">
+            <button
+              data-testid="upd-app-check"
+              className="btn small"
+              disabled={updAppBusy}
+              onClick={handleAppCheck}
+            >
+              {updAppBusy ? "检查中…" : "检查应用更新"}
+            </button>
+            {updAppUrl && (
+              <button
+                data-testid="upd-app-open"
+                className="btn small"
+                onClick={openAppDownloadPage}
+              >
+                打开下载页
+              </button>
+            )}
+          </div>
+          {updAppMsg && (
+            <p className="saved" data-testid="upd-app-msg">
+              {updAppMsg}
+            </p>
+          )}
           <div className="settings-actions">
             <button
               data-testid="btn-save-settings"

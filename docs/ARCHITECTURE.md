@@ -177,9 +177,14 @@ create_task → probe → chunker(ChunkPlan) → scheduler ⇄ persist(记账)
 | `download_video` | `url: String`, `save_dir: String`, `options?: TaskOptions`, `video_format_id?: String`, `audio_format_id?: String`, `keep_temp?: bool` | `VideoTask`（camelCase：`id/title/webpageUrl/videoTrackId/audioTrackId/tempDir/outputPath/keepTemp/status`） | 启动视频下载（内部重新 parse → 按格式 id 选轨，`None`=best → 双轨 `create_task` → 后台编排合并）。返回后实时状态走 `video-progress` 事件与 `query_video_status`。 |
 | `cancel_video` | `video_task_id: String` | `()` | 取消视频任务（任意阶段，幂等；终态 no-op）：取消双轨、杀 yt-dlp/ffmpeg 子进程、清临时目录与半成品。 |
 | `query_video_status` | `video_task_id: String` | `VideoTaskStatus`（serde snake_case：`"parsing"` \| `{"downloading_tracks":{video,audio}}` \| `"merging"` \| `{"completed":{path}}` \| `{"failed":msg}` \| `"cancelled"`） | 视频任务状态机快照（兜底 / 首帧填充）。 |
-| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy, mediaYtDlpPath, mediaFfmpegPath, bridgeEnabled, bridgePort, closeToTray, launchOnStartup, registerProtocol}` | 读取应用设置（工具路径为可选字符串，`null`=自动发现；系统集成三开关见 §6）。 |
-| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理 / **yt-dlp、ffmpeg 路径**）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；纯前端偏好「默认线程数」存 localStorage）。**工具路径校验**：填了但路径不存在 → 保存即报错（不静默回退）；空=自动发现（`PATH` → WinGet 标准落点）。**桥热更新**：`bridgeEnabled`/`bridgePort` 变化时停旧桥（graceful shutdown）并按新配置重绑端口、重写握手文件；关桥时删除 `bridge.json`。**系统集成副作用**：`launchOnStartup` / `registerProtocol` 变化时在提交前写/删 HKCU 注册表（见 §6），失败则整个保存报错回滚（写后读校验一致才提交）。 |
+| `get_app_config` | — | `AppConfig{maxConcurrentTasks, globalSpeedLimitBps, defaultProxy, mediaYtDlpPath, mediaFfmpegPath, bridgeEnabled, bridgePort, closeToTray, launchOnStartup, registerProtocol, updateManifestUrl, updaterBaseUrl}` | 读取应用设置（工具路径为可选字符串，`null`=自动发现；系统集成三开关见 §6；更新器两字段见 §7）。 |
+| `set_app_config` | `config: AppConfig` | `AppConfig`（normalize 后回显） | 保存应用设置：热更新引擎（全局限速桶 / 并发闸门 / 默认代理 / **yt-dlp、ffmpeg 路径**）并写 JSON 配置文件（`%APPDATA%/com.polyfetch.app/config.json`，启动时加载；纯前端偏好「默认线程数」存 localStorage）。**工具路径校验**：填了但路径不存在 → 保存即报错（不静默回退）；空=自动发现（`PATH` → WinGet 标准落点）。**更新器 URL 校验**：`updateManifestUrl` / `updaterBaseUrl` 填了就必须 http(s) 前缀，空=禁用/生产默认。**桥热更新**：`bridgeEnabled`/`bridgePort` 变化时停旧桥（graceful shutdown）并按新配置重绑端口、重写握手文件；关桥时删除 `bridge.json`。**系统集成副作用**：`launchOnStartup` / `registerProtocol` 变化时在提交前写/删 HKCU 注册表（见 §6），失败则整个保存报错回滚（写后读校验一致才提交）。 |
 | `take_pending_protocol_url` | — | `null` 或 `{url, suggestedSaveDir}`（camelCase） | 取走（并清空）`pfdownload://` 唤起时命令行解析出的目标 URL；`suggestedSaveDir` 是 Rust 侧兜底目录（下载目录，`POLYFETCH_BRIDGE_SAVE_DIR` env 可覆盖）。前端挂载后拉取一次（拉模式不会像事件那样在 webview 加载完成前丢失）。 |
+| `yt_dlp_current_version` | — | `{path, version}` | 本地探测当前 yt-dlp（遵守 `mediaYtDlpPath` → PATH → WinGet；无网络）：设置面板「更新」分区版本显示。 |
+| `check_yt_dlp_update` | — | `{current, path, latest, updateAvailable, error}` | yt-dlp 更新检查：`GET {api_base}/releases/latest`（UA 头 + 15s 超时；基址见 §7 `updaterBaseUrl`），日期版本字符串比较。**网络失败/限流 = 软答案**（`latest:null` + 可读 `error`），不是错误弹窗。 |
+| `update_yt_dlp` | — | `{newVersion}` | yt-dlp 自更新：下载 → SHA2-256SUMS 校验（不符删 tmp 报错）→ 原子替换当前生效的二进制 → 重探测 `--version` → 清 engine 工具缓存。**ffmpeg 不做更新**（见 §7）。 |
+| `check_app_update` | — | `{configured, current, latest, updateAvailable, downloadUrl, notes, error}` | 应用 manifest 更新检查框架（`updateManifestUrl` 未配置 → `configured:false`；v0.1.0 不自动安装）。 |
+| `open_app_update_url` | `url: String` | `()` | opener 打开 manifest 提供的下载页（仅 http(s)，其余拒绝）。 |
 
 事件转发：setup 内两个常驻循环 —— `subscribe()` → `task-progress`（既有），`subscribe_video()` → `video-progress`（camelCase `VideoProgress{videoTaskId,title,status,videoTrackId?,audioTrackId?}`）；Lagged 优雅跳过，模式一致。第三个事件源是**桥服务**：`bridge-task`（`{taskId, url, port}`，浏览器扩展经桥创建任务时发出，前端据此补任务行，字节进度仍走 `task-progress`）。
 
@@ -259,6 +264,17 @@ GUI E2E 与 `pnpm tauri dev` 未在本轮重跑（前端与 IPC 归下一棒；e
 
 **本会话修复的实现 bug**（E2E 抓出来的）：① 协议查询/删除误把 HKCU 全路径传给以 `Software\Classes` 为基准的相对操作 → 写/读/删全部落到嵌套伪键 `Classes\Software\Classes\…`（改为裸类名 + 回归测试守护）；② `get_pfdownload_protocol` 同样传了全路径 → 写后校验不一致导致保存失败回滚；③ Windows ShellExecute 协议派发会在 URI 尾部附加字面 `/` → 解析器剥离（`%2F` 不受影响），否则引擎拿到的 URL 尾段为空、文件名回退 `download`。
 
+### 更新器迭代（本会话：yt-dlp 自更新 + 应用 manifest 框架）
+
+| 命令 | 结果 |
+|---|---|
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo check --workspace --all-targets` | exit 0（仅剩基线遗留的 registry.rs `PROTOCOL_KEY_PATH` dead_code warning，非本会话引入） |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo test --workspace` | exit 0（**157 项全绿 + 1 项 `#[ignore]`**：engine 94 + src-tauri 63（新增 updater 33 项 + 更新器配置 3 项，基线 126 → 157）） |
+| `$env:CARGO_TARGET_DIR='C:\ct'; cargo test -p polyfetch --lib updater::tests::real_github_check_yt_dlp_update -- --ignored --nocapture` | exit 0（真实 GitHub 直连：current=2026.11.23（winget）/ latest=2026.12.06 / updateAvailable=true，2.41s） |
+| `pnpm build`（tsc && vite build） | exit 0 |
+| `node .e2e/e2e_upd.mjs` | exit 0（**更新器 E2E 24/24 全绿**，见 §7；真实 winget yt-dlp.exe mtime+size 前后一致） |
+| `node .e2e/e2e_drive.mjs` 等 5 套旧 E2E | 回归全绿（27/28/38/29/34，见下表） |
+
 ## 5. 浏览器桥（browser bridge，`src-tauri/src/bridge.rs` + `extension/`）
 
 让浏览器扩展把下载交给 PolyFetch 接管。完整协议、安全模型论证与 Firefox 适配注意事项见 `docs/BROWSER_EXTENSION.md`；此处只记架构要点。
@@ -331,3 +347,15 @@ CloseRequested（点 X / WM_CLOSE / 脚本 window.close()）
 
 - 单测（`registry.rs` 7 项 + `lib.rs` 5 项）：注册表写→查→删往返（**测试专用名** `PolyFetchTest_Auto` / `pfdownload-test`，测前测后各清一次且互不交叉——并行测试下共享清扫会互删）；URI 编解码往返/拒绝/嵌套；AppConfig 三字段默认值/camelCase wire/legacy 缺键/落盘往返/不进 EngineConfig。
 - E2E `.e2e/e2e_sys.mjs`（CDP + 真实 shell 派发）：托盘链（默认值断言 → **真 WM_CLOSE 驱动关窗** → 进程存活 + 主窗句柄归零=托盘驻留）→ 设置往返（三开关翻转保存 → HKCU reg query 断言 → 重启读回 OFF/ON/ON + config.json 断言）→ **真协议唤起**（`Start-Process "pfdownload://…"` → OS 经注册类拉起 dev exe → range-server 命中增量 + 文件落 Downloads）→ 清理 + 注册表零残留核验（reg query 全部 NOT FOUND）。
+
+## 7. 组件更新器（yt-dlp 自更新 + 应用 manifest 框架，`src-tauri/src/updater.rs`）
+
+完整架构 / 校验链 / 安全论证 / 手动网络测试步骤见 **`docs/UPDATER.md`**；此处只记要点。
+
+- **yt-dlp 更新链**：`find_yt_dlp_with` 定位当前生效二进制（遵守 `mediaYtDlpPath`）→ `GET {api_base}/releases/latest`（UA 必带，15s）→ 日期版本字符串比较 → 需要更新时 `GET {dl_base}/yt-dlp.exe` 流式写**同目录 tmp**（边写边 sha256）→ 与 release 自带的 `SHA2-256SUMS` 中 `yt-dlp.exe` 行比对（兼容 `*` 二进制标记/大写/CRLF/大小写不敏感文件名）→ 原子 `rename` 覆盖（Windows=MOVEFILE_REPLACE_EXISTING；目标被占用兜底 remove+rename）→ 重探测 `--version` → 清 `media::clear_tool_cache()`。**任何失败：tmp 删除、原文件不动。**
+- **温和失败**：GitHub 不可达/限流 → `{latest:null, updateAvailable:false, error:可读中文}`（check 是软答案；update 是 Err 字符串）——被墙/断网降级为提示，不崩 UI。
+- **AppConfig**：`updateManifestUrl`（高级输入框，空=禁用，保存校验 http(s) 前缀）+ `updaterBaseUrl`（内部字段，UI 不显示，仅测试/E2E 注入把两个端点指到本地 mock；前端保存时透明回传）。
+- **应用更新框架**：`check_app_update` 拉 JSON manifest `{version, notes?, url?, sha256?}` 与 `CARGO_PKG_VERSION` 数值点分比较；v0.1.0 **只检查不安装**（NSIS 产物 + sha256/签名校验的扩展点见 UPDATER.md §2）。
+- **范围**：ffmpeg 不更新（体积大版本稳定）；`sha256`/`reqwest`(rustls) 复用 workspace lock 已有版本，无新 crate。
+- **测试**：`updater.rs` 33 项（26 单测 + 7 mock 集成，全本地 axum 不联网）+ 1 项 `#[ignore]` 真实 GitHub 检查 + `lib.rs` 更新器配置 3 项（wire/normalize+校验/落盘往返）。
+- **E2E `.e2e/e2e_upd.mjs`（CDP + 本地 mock :18899，24 断言全过）**：set_app_config 注入 mock 基址与 **fake yt-dlp .cmd 路径（绝不指向真实 winget 文件）** → 版本显示 2026.11.23 → 检查 → 发现新版本 2026.12.25 → 立即更新 → 更新完成 + 版本显示刷新 → fake 文件字节 sha256 == mock 载荷 → 无 tmp 残留 → 复查"已是最新" → 应用 manifest 检查 v9.9.9 可用 + 打开按钮存在（不点击）→ config.json 持久化断言 → **真实 winget yt-dlp.exe mtime+size 前后一致（未触碰证明）** → 清理零残留。配套：`tauri.conf.json` 开 `withGlobalTauri`（E2E 经 `window.__TAURI__.core.invoke` 走 `set_app_config` 注入）。

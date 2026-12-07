@@ -209,6 +209,13 @@ async fn probe_version(path: &Path, flag: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Public probe wrapper for the updater (`src-tauri/src/updater.rs`): run
+/// `--version` on an explicit path after replacing the binary, to assert the
+/// new version is live. Empty string when the probe fails.
+pub async fn probe_yt_dlp_version(path: &Path) -> String {
+    probe_version(path, "--version").await
+}
+
 fn find_in_path(exe_names: &[&str]) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {

@@ -33,10 +33,15 @@ axum = "0.8"
 rand = "0.10"
 # direct dep for the broadcast forwarder error types + bridge serve loop
 # (tauri already ships tokio; features are additive/unified)
-tokio = { version = "1", features = ["sync", "macros", "rt", "rt-multi-thread", "net", "time", "io-util"] }
+tokio = { version = "1", features = ["sync", "macros", "rt", "rt-multi-thread", "net", "time", "io-util", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 engine = { path = "../engine" }
+# updater: GitHub release check + streaming download + sha256 verify
+# (reqwest 0.12 / sha2 0.10 are already in the workspace lock via engine —
+# features unify, no new crates)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

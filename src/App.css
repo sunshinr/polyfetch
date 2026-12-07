@@ -432,3 +432,15 @@ body {
   font-size: 12px;
   word-break: break-all;
 }
+
+/* updater section (docs/UPDATER.md): inline version + action rows */
+.upd-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.upd-version {
+  font-size: 13px;
+  color: var(--text, inherit);
+  font-variant-numeric: tabular-nums;
+}

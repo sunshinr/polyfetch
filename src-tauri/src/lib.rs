@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 mod bridge;
 mod registry;
+mod updater;
 
 /// Shared application state: one engine handle serves every task, plus the
 /// persisted app configuration (mirror of the engine's `EngineConfig`) and
@@ -77,6 +78,14 @@ pub struct AppConfig {
     /// Register the `pfdownload://` protocol class in HKCU (shell dispatch →
     /// `"<exe>" "%1"`), default off.
     pub register_protocol: bool,
+    /// Application self-update manifest URL (advanced setting); `None`/"" =
+    /// disabled (v0.1.0 has no release channel — check-only framework, see
+    /// docs/UPDATER.md). Must start with http:// or https://.
+    pub update_manifest_url: Option<String>,
+    /// INTERNAL, not exposed in the UI: base URL overriding the GitHub
+    /// endpoints of the yt-dlp updater (tests/E2E point it at a local mock
+    /// server). `None`/"" = production GitHub constants.
+    pub updater_base_url: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -92,6 +101,8 @@ impl Default for AppConfig {
             close_to_tray: true,
             launch_on_startup: false,
             register_protocol: false,
+            update_manifest_url: None,
+            updater_base_url: None,
         }
     }
 }
@@ -114,6 +125,14 @@ impl AppConfig {
             *slot = match slot.take() {
                 Some(p) if p.trim().is_empty() => None,
                 Some(p) => Some(p.trim().to_string()),
+                None => None,
+            };
+        }
+        // Updater URLs: blank = disabled / production defaults; otherwise trim.
+        for slot in [&mut self.update_manifest_url, &mut self.updater_base_url] {
+            *slot = match slot.take() {
+                Some(u) if u.trim().is_empty() => None,
+                Some(u) => Some(u.trim().to_string()),
                 None => None,
             };
         }
@@ -141,6 +160,17 @@ impl AppConfig {
             if let Some(p) = p {
                 if !Path::new(p).exists() {
                     return Err(format!("{label} 路径不存在: {p}"));
+                }
+            }
+        }
+        for (label, u) in [
+            ("更新清单地址", &self.update_manifest_url),
+            ("更新器基址", &self.updater_base_url),
+        ] {
+            if let Some(u) = u {
+                let ok = u.starts_with("http://") || u.starts_with("https://");
+                if !ok {
+                    return Err(format!("{label}必须以 http:// 或 https:// 开头: {u}"));
                 }
             }
         }
@@ -452,6 +482,73 @@ fn take_pending_protocol_url(state: State<'_, AppState>) -> Option<PendingProtoc
     })
 }
 
+/* ==================== updater commands (docs/UPDATER.md) ==================== */
+
+/// Local-only yt-dlp probe for the settings panel: resolved path + current
+/// `--version` (honors `mediaYtDlpPath`, falls back to PATH/WinGet). No
+/// network access — the GitHub check is `check_yt_dlp_update`.
+#[tauri::command]
+async fn yt_dlp_current_version(
+    state: State<'_, AppState>,
+) -> Result<updater::YtDlpToolInfo, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let tool = engine::media::find_yt_dlp_with(&EngineConfig::from(&cfg))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(updater::YtDlpToolInfo {
+        path: tool.path.display().to_string(),
+        version: tool.version,
+    })
+}
+
+/// yt-dlp update check against GitHub (or the mock base when
+/// `updaterBaseUrl` is set, tests/E2E only). Network failure is a soft
+/// answer (`latest: null` + readable error), never a hard IPC error.
+#[tauri::command]
+async fn check_yt_dlp_update(state: State<'_, AppState>) -> Result<updater::YtDlpUpdateStatus, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let (api, _dl) = updater::bases_for(cfg.updater_base_url.as_deref());
+    Ok(updater::check_yt_dlp_update_at(&EngineConfig::from(&cfg), &api).await)
+}
+
+/// yt-dlp self-update: download → sha256 verify (release SHA2-256SUMS) →
+/// atomic replace of the currently effective binary → re-probe version.
+/// The engine tool cache is cleared so the next parse uses the new binary.
+#[tauri::command]
+async fn update_yt_dlp(state: State<'_, AppState>) -> Result<updater::YtDlpUpdateResult, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let tool = engine::media::find_yt_dlp_with(&EngineConfig::from(&cfg))
+        .await
+        .map_err(|e| e.to_string())?;
+    let (api, dl) = updater::bases_for(cfg.updater_base_url.as_deref());
+    let res = updater::update_yt_dlp_at(&api, &dl, &tool.path).await?;
+    // The replaced binary invalidates the cached (path → version) probes.
+    engine::media::clear_tool_cache();
+    Ok(res)
+}
+
+/// Application manifest update check (framework only; no auto-install in
+/// v0.1.0). Unconfigured / unreachable / unparseable are all soft answers.
+#[tauri::command]
+async fn check_app_update(state: State<'_, AppState>) -> Result<updater::AppUpdateStatus, String> {
+    let url = state.config.lock().unwrap().update_manifest_url.clone();
+    Ok(updater::check_app_update_at(url.as_deref()).await)
+}
+
+/// Open the manifest-provided download URL in the system browser (opener
+/// plugin). http(s) only — the URL comes from the remote manifest.
+#[tauri::command]
+fn open_app_update_url(app: AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(format!("仅允许打开 http(s) 链接: {trimmed}"));
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 /// Show (and focus) the main window — used by the tray icon click and the
 /// tray "显示主窗口" menu item, and after protocol activation from the
 /// hidden state.
@@ -639,7 +736,12 @@ pub fn run() {
             query_video_status,
             get_app_config,
             set_app_config,
-            take_pending_protocol_url
+            take_pending_protocol_url,
+            yt_dlp_current_version,
+            check_yt_dlp_update,
+            update_yt_dlp,
+            check_app_update,
+            open_app_update_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -893,5 +995,80 @@ mod tests {
         let none = EngineConfig::from(&AppConfig::default());
         assert_eq!(none.media_yt_dlp_path, None);
         assert_eq!(none.media_ffmpeg_path, None);
+    }
+
+    /* ---------- updater config (docs/UPDATER.md) ---------- */
+
+    #[test]
+    fn updater_config_defaults_and_wire_format() {
+        let d = AppConfig::default();
+        assert_eq!(d.update_manifest_url, None, "app update check defaults OFF");
+        assert_eq!(d.updater_base_url, None, "updater base defaults to GitHub");
+
+        // camelCase wire keys, optional keys absent in old configs
+        let json = serde_json::json!({
+            "updateManifestUrl": " https://example.com/pf-manifest.json ",
+            "updaterBaseUrl": "http://127.0.0.1:18899/"
+        });
+        let c: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            c.update_manifest_url.as_deref(),
+            Some(" https://example.com/pf-manifest.json ")
+        );
+        assert_eq!(c.updater_base_url.as_deref(), Some("http://127.0.0.1:18899/"));
+
+        let legacy: AppConfig =
+            serde_json::from_value(serde_json::json!({ "maxConcurrentTasks": 2 })).unwrap();
+        assert_eq!(legacy.update_manifest_url, None);
+        assert_eq!(legacy.updater_base_url, None);
+    }
+
+    #[test]
+    fn updater_config_normalized_and_validated() {
+        // blank = disabled / production defaults
+        let cfg = AppConfig {
+            update_manifest_url: Some("  ".into()),
+            updater_base_url: Some("  ".into()),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(cfg.update_manifest_url, None);
+        assert_eq!(cfg.updater_base_url, None);
+
+        // trim on save
+        let cfg = AppConfig {
+            update_manifest_url: Some(" https://x/pf.json ".into()),
+            updater_base_url: Some(" http://127.0.0.1:1/ ".into()),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(cfg.update_manifest_url.as_deref(), Some("https://x/pf.json"));
+        assert_eq!(cfg.updater_base_url.as_deref(), Some("http://127.0.0.1:1/"));
+        assert!(cfg.validated().is_ok());
+
+        // bad scheme is rejected on save (both fields)
+        let bad = AppConfig {
+            update_manifest_url: Some("ftp://x/pf.json".into()),
+            ..Default::default()
+        };
+        assert!(bad.validated().is_err());
+        let bad = AppConfig {
+            updater_base_url: Some("file:///tmp".into()),
+            ..Default::default()
+        };
+        assert!(bad.validated().is_err());
+    }
+
+    #[test]
+    fn updater_config_roundtrips_through_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = AppConfig {
+            update_manifest_url: Some("https://x/pf.json".into()),
+            updater_base_url: Some("http://127.0.0.1:18899".into()),
+            ..Default::default()
+        };
+        persist_config(Some(&path), &cfg);
+        assert_eq!(load_config_from_disk(Some(&path)), cfg);
     }
 }

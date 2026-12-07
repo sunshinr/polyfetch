@@ -56,6 +56,8 @@ Tauri 首次 NSIS build 会从 GitHub 拉取两件工具到 `%LOCALAPPDATA%\taur
 | 写入点 | 实测内容 |
 |---|---|
 | 安装目录 | `%LOCALAPPDATA%\PolyFetch\`：`polyfetch.exe`（7,803,904 B）+ `uninstall.exe`（83,123 B） |
+
+> **本机实测注记（安装位置解析）**：本机存在历史遗留的双用户目录（`C:\Users\Administrator` 与 `D:\Users\Administrator`，注册表 ProfileList/User Shell Folders 口径均指 C 盘）。实测首次全新安装按系统口径落 C 盘；若注册表残留旧键（指向 D 盘），升级安装会**沿用旧键的 InstallLocation**（NSIS `.onInit` 升级检测）——因此曾观察到落 `D:\Users\Administrator\AppData\Local\PolyFetch` 的安装。键、文件、卸载器三者路径自洽，「程序和功能」卸载闭环不受影响；桥为 TCP 服务，安装盘符与扩展/接管链路无关。清理旧键后重装即回到默认目录。
 | 卸载键 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\PolyFetch`（完整键值见下） |
 | 开始菜单 | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\PolyFetch.lnk` |
 | 桌面 | `Desktop\PolyFetch.lnk`（模板默认创建，未加配置禁用） |

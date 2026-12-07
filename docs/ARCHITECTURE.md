@@ -291,7 +291,7 @@ GUI E2E 与 `pnpm tauri dev` 未在本轮重跑（前端与 IPC 归下一棒；e
 
 **安全模型（纵深）**：① 只绑 loopback；② 写请求 Bearer token（32 字节 OS 熵 hex，随桥启动生成）；③ CORS 只放行扩展 Origin（网页带 `Authorization` 必触发预检被拒）；④ Host 必须是 loopback（杀 DNS rebinding）；⑤ body 64 KiB 上限（413）。
 
-**握手与端口**：`%APPDATA%/com.polyfetch.app/bridge.json` `{port, token}` 原子写；端口取 `AppConfig.bridgePort`（默认 17610），占用时递增重试 ≤10 次，实际端口写回握手文件；`set_app_config` 检测 `bridgeEnabled`/`bridgePort` 变化 → 停旧桥（watch-channel graceful shutdown）+ 重绑；关桥删除握手文件。
+**握手与端口**：`%APPDATA%/com.polyfetch.app/bridge.json` `{port, token}` 原子写；端口取 `AppConfig.bridgePort`（默认 17610），占用时递增重试 ≤10 次，实际端口写回握手文件；`set_app_config` 检测 `bridgeEnabled`/`bridgePort` 变化 → 停旧桥（watch-channel graceful shutdown）+ 重绑；关桥删除握手文件。**优雅退出（托盘「退出」/ 最后一窗关闭）经 `RunEvent::Exit` 钩子同样删除握手文件**（`remove_bridge_handshake_file`，单测守护）——握手文件不再比它描述的桥活得更久，死 token 不再误导扩展诊断；强杀进程不触发（尽力清理语义）。token 每次启动随机生成 → 扩展侧配套自愈：`ensureBridge(force)` 带 **5s TTL 缓存**、`handOffToPolyFetch` 两轮 attempt（401/网络失败 → 强制重 ping → 单次重试），接管失败的 `Failed to fetch` / `unauthorized` 两类报错已被翻译与自愈（详见 BROWSER_EXTENSION.md §7；扩展侧逻辑单测 `.e2e/ext_handoff_unit.mjs` 17 断言）。
 
 **GUI 事件链路**：桥任务不在前端 React state 里诞生 → `bridge-task` 事件（`{taskId, url, port}`）由 `App.tsx` 监听补行（`query_progress` 初始快照），随后字节进度复用 `task-progress` 通道，操作（暂停/恢复/取消）与 GUI 自建任务完全一致。
 

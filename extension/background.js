@@ -10,6 +10,12 @@
 
 const DEFAULT_PORT = 17610;
 const PORT_SCAN_RANGE = 9; // try port..port+9
+// The bridge rotates its token on every app start, so a cached {port, token}
+// pair is only trusted for this long; after it expires the next hand-off
+// re-pings (cheap on loopback) and picks up the fresh token.
+const BRIDGE_CACHE_TTL_MS = 5000;
+const BRIDGE_NOT_RUNNING =
+  "未检测到 PolyFetch——请先启动 PolyFetch 应用（任务栏或托盘图标）；若应用已在运行，请到扩展弹窗「桥设置」点保存重新发现";
 const MAX_CAPTURES = 500;
 const BIG_FILE_BYTES = 8 * 1024 * 1024; // content-length heuristic threshold
 const BADGE_MAX = "99+";
@@ -58,9 +64,20 @@ async function pingPort(port) {
   }
 }
 
-// Cached-token fast path -> cached port -> default -> ascending scan.
-async function ensureBridge() {
-  if (state.bridge.port && state.bridge.token) return state.bridge;
+// TTL-validated cached-token fast path -> cached port -> default -> ascending
+// scan. `force` skips the TTL window (used when a hand-off just failed with a
+// network error or 401 and the cache is presumed stale).
+async function ensureBridge(force = false) {
+  const cached = state.bridge;
+  if (
+    !force &&
+    cached.port &&
+    cached.token &&
+    cached.checkedAt &&
+    Date.now() - cached.checkedAt < BRIDGE_CACHE_TTL_MS
+  ) {
+    return cached;
+  }
   await loadPersisted();
   const first = state.bridge.port || DEFAULT_PORT;
   const hit = await pingPort(first);
@@ -96,28 +113,49 @@ async function bridgeStatus() {
 
 /* ---------------- download hand-off ---------------- */
 
+async function postDownload(port, token, payload) {
+  return fetch(`http://127.0.0.1:${port}/download`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+// Hand-off with self-healing. The bridge rotates its token on every app
+// restart, so a cached token can go stale between runs: a 401 forces one
+// re-discovery (fresh /ping -> fresh token) and a single retry. A network
+// failure ("Failed to fetch" = app not running) is translated into a human
+// message instead of surfacing the raw TypeError. Both failures share the
+// two-attempt loop below (attempt 0 = cached path, attempt 1 = forced
+// re-discovery).
 async function handOffToPolyFetch(url, opts = {}) {
-  const b = await ensureBridge();
-  if (!b) throw new Error(`PolyFetch 桥不可达（端口 ${state.bridge.port || DEFAULT_PORT} 附近未发现服务）`);
   const payload = {
     url,
     referer: opts.referer || undefined,
     headers: opts.headers || undefined,
     filename: opts.filename || undefined,
   };
-  const res = await fetch(`http://127.0.0.1:${b.port}/download`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${b.token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const b = await ensureBridge(attempt > 0);
+    if (!b) throw new Error(BRIDGE_NOT_RUNNING);
+    let res;
+    try {
+      res = await postDownload(b.port, b.token, payload);
+    } catch {
+      // Cached discovery said "up" but the socket refused (app closed right
+      // after the ping, or a stale cache entry). Force re-discovery once.
+      if (attempt === 1) throw new Error(BRIDGE_NOT_RUNNING);
+      continue;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return data.taskId;
+    if (res.status === 401 && attempt === 0) continue; // token rotated: re-ping, retry once
     throw new Error(data.error || `桥返回 HTTP ${res.status}`);
   }
-  return data.taskId;
+  throw new Error(BRIDGE_NOT_RUNNING);
 }
 
 /* ---------------- capture list ---------------- */

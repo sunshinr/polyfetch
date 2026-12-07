@@ -98,6 +98,24 @@ MV3 结构，纯原生 JS，无构建工具：
 ## 6. 测试与验收
 
 - Rust 侧（`src-tauri/src/bridge.rs` `#[cfg(test)]`）：握手文件往返/损坏、token 强度、bind 重试、token 校验 401、CORS 预检分支、非 loopback Host 403、413、下载端到端（含 Referer/X-E2E-Token 逐请求到达 + sha256）、错误码映射。
+- 扩展侧（`.e2e/ext_handoff_unit.mjs`，vm 加载真实 background.js + mock chrome/fetch，17 断言）：无桥时友好报错（不裸抛 "Failed to fetch"）、**401 自愈**（缓存 token 过期 → 强制重 ping → 新 token 重试一次）、POST 网络异常翻译、TTL 缓存命中/过期重 ping、双 401 透传真实错误。
 - E2E（`.e2e/e2e_bridge.mjs`，29 断言）：起真实 dev + 真实 range-server 4 MiB 文件，模拟扩展完整行为（ping → Bearer POST → GUI 行出现 → completed → 落盘 sha256 一致），含全部安全断言（401 / evil Origin 预检 403 / chrome- & moz-extension 预检 204 / 500 映射）。
 - 扩展质量门：`node --check` 全部 js；`manifest.json` JSON 解析断言（node -e）。
 - 回归：`e2e_drive.mjs` 27/27、`e2e_v2.mjs` 28/28、`e2e_media.mjs` 38/38 全绿。
+
+## 7. 故障排查：接管失败的两类报错（已自愈 + 手动处理）
+
+桥的 token 是**每次应用启动随机生成**的（32 字节 OS 熵，写进 `bridge.json` 与 `/ping` 响应），扩展缓存的 token 因此会在应用重启后过期。两类经典报错与现状：
+
+| 报错 | 根因 | 现状 |
+|---|---|---|
+| `Failed to fetch` | 应用没在运行（127.0.0.1:17610 无监听，连接拒绝）；或扩展缓存的发现结果过期（ping 后应用退出） | 已修复：POST 网络异常被翻译为「未检测到 PolyFetch——请先启动 PolyFetch 应用…」，不再裸抛 TypeError |
+| `unauthorized: missing or invalid bearer token` | 应用重启后 token 轮换，扩展还在用缓存旧 token | 已修复：缓存带 **5 秒 TTL**（过期自动重 ping）；401 触发**强制重发现 + 单次重试**（ping → 新 token → POST），正常重启后接管自动恢复 |
+
+**用户侧处理顺序**（若仍失败）：
+1. 确认 PolyFetch 在运行（任务栏/托盘图标；关窗默认只是收到托盘，托盘「退出」才真正退出）；
+2. `edge://extensions` → 扩展卡片「重新加载」——让 service worker 用修复后的代码重建（旧 SW 常驻内存里的旧逻辑不会热更）；
+3. 扩展弹窗「桥设置」→ 点保存 → 强制重新发现端口与 token；
+4. 若报「桥返回 HTTP 401」持续出现：PolyFetch 的 `bridge.json`（`%APPDATA%\com.polyfetch.app\bridge.json`）里的 token 与 `/ping` 返回应一致；不一致说明桥被重启过，重载扩展即可。应用退出（托盘「退出」）时会删除 `bridge.json`——文件不存在 = 桥不在，属正常。
+
+修复实现：`extension/background.js` 的 `ensureBridge(force)`（TTL 缓存）与 `handOffToPolyFetch`（两轮 attempt：attempt 0 走缓存，网络失败/401 → attempt 1 强制重发现重试一次；两轮后如实透传桥的错误）。

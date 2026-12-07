@@ -639,6 +639,17 @@ fn spawn_video_forwarder(app: AppHandle, engine: Arc<EngineHandle>) {
     });
 }
 
+/// Best-effort exit cleanup: the bridge handshake file must not outlive the
+/// bridge it describes — a stale `bridge.json` (port + token of a dead server)
+/// misleads extension debugging. Runs on graceful exits only (tray 退出 via
+/// `app.exit(0)`, or the last window closing); hard kills leave the file.
+fn remove_bridge_handshake_file(path: &Option<PathBuf>) -> bool {
+    match path {
+        Some(p) => std::fs::remove_file(p).is_ok(),
+        None => false,
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Command-line switches read once, before the event loop:
@@ -743,8 +754,15 @@ pub fn run() {
             check_app_update,
             open_app_update_url
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<AppState>() {
+                    remove_bridge_handshake_file(&state.bridge_handshake_path);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -761,6 +779,26 @@ mod tests {
                 engine::version()
             )
         );
+    }
+
+    #[test]
+    fn bridge_handshake_removed_on_exit_cleanup() {
+        let none_removed = remove_bridge_handshake_file(&None);
+        assert!(!none_removed);
+
+        let dir = std::env::temp_dir().join("polyfetch-test-handshake-cleanup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge.json");
+        std::fs::write(&path, r#"{"port":17610,"token":"t"}"#).unwrap();
+        let removed = remove_bridge_handshake_file(&Some(path.clone()));
+        assert!(removed);
+        assert!(!path.exists());
+
+        // Missing file: best-effort semantics, removal reports failure but
+        // must not panic (Exit hook is fire-and-forget).
+        let missing = remove_bridge_handshake_file(&Some(dir.join("absent.json")));
+        assert!(!missing);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

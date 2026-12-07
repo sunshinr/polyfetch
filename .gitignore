@@ -15,6 +15,10 @@ dist-ssr
 # One-off E2E scripts + artifacts (keep scripts on disk, never commit)
 .e2e/
 
+# Rust build artifacts (CARGO_TARGET_DIR normally points to C:\ct, outside the repo;
+# keep the ignore in case a build runs without the env var)
+target/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

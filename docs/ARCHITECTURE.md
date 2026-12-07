@@ -359,3 +359,27 @@ CloseRequested（点 X / WM_CLOSE / 脚本 window.close()）
 - **范围**：ffmpeg 不更新（体积大版本稳定）；`sha256`/`reqwest`(rustls) 复用 workspace lock 已有版本，无新 crate。
 - **测试**：`updater.rs` 33 项（26 单测 + 7 mock 集成，全本地 axum 不联网）+ 1 项 `#[ignore]` 真实 GitHub 检查 + `lib.rs` 更新器配置 3 项（wire/normalize+校验/落盘往返）。
 - **E2E `.e2e/e2e_upd.mjs`（CDP + 本地 mock :18899，24 断言全过）**：set_app_config 注入 mock 基址与 **fake yt-dlp .cmd 路径（绝不指向真实 winget 文件）** → 版本显示 2026.11.23 → 检查 → 发现新版本 2026.12.25 → 立即更新 → 更新完成 + 版本显示刷新 → fake 文件字节 sha256 == mock 载荷 → 无 tmp 残留 → 复查"已是最新" → 应用 manifest 检查 v9.9.9 可用 + 打开按钮存在（不点击）→ config.json 持久化断言 → **真实 winget yt-dlp.exe mtime+size 前后一致（未触碰证明）** → 清理零残留。配套：`tauri.conf.json` 开 `withGlobalTauri`（E2E 经 `window.__TAURI__.core.invoke` 走 `set_app_config` 注入）。
+
+## 8. 发布（NSIS 打包 + 安装/卸载验证，`tauri.conf.json` bundle）
+
+完整打包命令、安装行为清单、签名说明与用户手动验证清单见 **`docs/DISTRIBUTION.md`**；此处只记要点。
+
+- **bundle 配置**：`targets: ["nsis"]`（只产 NSIS，无 msi）；`windows.nsis.installMode: "currentUser"`（per-user、无需管理员、只写 HKCU）、`languages: ["SimpChinese", "English"]`、`displayLanguageSelector: false`（默认简中）。`productName`/`identifier`/`version 0.1.0` 与 Cargo.toml 保持一致（版本两处同步改）。
+- **产物**：`pnpm tauri build`（受 §4 的 `CARGO_TARGET_DIR='C:\ct'` 约束，bundle 产物跟随落在 `C:\ct\release\bundle\nsis\PolyFetch_0.1.0_x64-setup.exe`，2.55 MiB；首 build 会从 GitHub 拉 NSIS 3.13 工具链到 `%LOCALAPPDATA%\tauri\NSIS`，hash 校验，失败可手动放置）。
+- **安装行为（实测）**：静默 `/S` 装到 `%LOCALAPPDATA%\PolyFetch\`（Tauri currentUser 模板默认目录，**不带 Programs 段**——与 TDM Fast 的目录惯例差异见 DISTRIBUTION.md §3）+ `HKCU\...\Uninstall\PolyFetch` 键（DisplayName/DisplayVersion/Publisher/UninstallString/EstimatedSize 等）+ 开始菜单与桌面快捷方式；**不写** Run 自启动键与 `pfdownload://` 协议键（两者均为应用内 `set_app_config` 开关的副作用，§6）。
+- **卸载行为（实测）**：`uninstall.exe /S _?=$INSTDIR` 删除主 exe、快捷方式、Uninstall 键；`_?=` 模式固有残留 `uninstall.exe` 自身（NSIS 原位运行无法自删）；应用数据目录（`%APPDATA%\com.polyfetch.app`）不清理（含用户下载元数据，破坏性）。
+- **冒烟**：安装版 `--hidden` 启动存活（托盘驻留）→ 无参启动 EnumWindows 命中 `class=Tauri Window` 主窗口——安装版行为与 dev 一致。
+- **签名**：当前未签名（`NotSigned`），SmartScreen/杀软信誉影响与 `certificateThumbprint`/`digestAlgorithm` 扩展点见 DISTRIBUTION.md §6。
+
+### 发布验证矩阵（本会话实测）
+
+| 步骤 | 断言 | 结果 |
+|---|---|---|
+| 前置核验（目录/Uninstall 键/进程/Run/协议键） | 全零残留 | PASS |
+| `pnpm tauri build` | exit 0、bundle 日志无 error、产物含 PolyFetch+0.1.0 | PASS |
+| 静默安装 `setup.exe /S` | 安装目录 + Uninstall 键九值 + 快捷方式 ×2 | PASS（≈8s，exit 0） |
+| 冒烟 `--hidden` / 无参 | 3s/8s 存活、EnumWindows 主窗口、干净退出 | PASS |
+| 静默卸载 `uninstall.exe /S _?=...` | 主 exe/键/快捷方式消失 | PASS（≈3s，残留 uninstall.exe 已记录） |
+| 残留总核验 | Run 键 / 协议键 / Uninstall 键 / 进程 / 目录全零 | PASS（清理后回到无安装状态） |
+| `cargo test --workspace` | 156 passed / 0 failed / 2 ignored（收集 158，与基线集合一致） | PASS |
+| `pnpm build` | exit 0 | PASS |

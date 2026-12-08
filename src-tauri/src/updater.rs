@@ -919,7 +919,9 @@ mod tests {
         .await;
         let st = check_app_update_at(Some(&format!("{base}/manifest.json"))).await;
         assert!(st.configured, "{st:?}");
-        assert_eq!(st.current, "0.1.0");
+        // current is CARGO_PKG_VERSION verbatim — assert against the macro so
+        // release version bumps don't silently break this test again.
+        assert_eq!(st.current, env!("CARGO_PKG_VERSION"));
         assert_eq!(st.latest.as_deref(), Some("9.9.9"));
         assert!(st.update_available, "{st:?}");
         assert_eq!(st.download_url.as_deref(), Some("http://127.0.0.1:1/app"));

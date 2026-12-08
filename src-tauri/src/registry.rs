@@ -12,25 +12,24 @@
 // the production names ("PolyFetch" / "pfdownload"); test-only variants take
 // explicit names so unit tests never touch production keys, and clean up
 // after themselves.
+//
+// PLATFORM GATING: the registry features are Windows-only — the `winreg`
+// crate is a `[target.'cfg(windows)'.dependencies]` entry (see Cargo.toml),
+// the winreg-backed implementation lives in `mod imp` behind
+// `#[cfg(windows)]`, and non-Windows builds get same-signature stubs
+// (`mod stub` below): registration-style functions return
+// Err("此功能仅支持 Windows"), lookup-style functions return Ok(None)
+// ("not registered"). Pure string logic (URI parsing, command-line
+// formatting) compiles everywhere unchanged, so the lib.rs call sites and
+// this module's public signatures are platform-independent.
 
 use std::path::Path;
 
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-/// Run value name for the autostart entry.
-pub const AUTOSTART_VALUE_NAME: &str = "PolyFetch";
-/// `HKCU\Software\Classes\pfdownload` — full path from HKCU (read side).
-pub const PROTOCOL_KEY_PATH: &str = r"Software\Classes\pfdownload";
-/// The bare class name under `HKCU\Software\Classes` (write side: keys are
-/// created/deleted RELATIVE to the opened Classes key — passing the full
-/// HKCU-relative path here would nest a literal `Software\Classes\…` subkey
-/// inside Classes, a bug this constant's existence documents).
-pub const PROTOCOL_CLASS_NAME: &str = "pfdownload";
 /// URI scheme handled by the protocol class (lowercase).
 pub const PROTOCOL_SCHEME: &str = "pfdownload://";
 
 // ---------------------------------------------------------------------------
-// Autostart (HKCU\...\CurrentVersion\Run)
+// Cross-platform pure helpers (no registry access — compiled everywhere)
 // ---------------------------------------------------------------------------
 
 /// The Run value this app writes: `"<exe>" --hidden` (quoted: exe paths with
@@ -39,155 +38,234 @@ pub fn autostart_command_line(exe: &Path) -> String {
     format!("\"{}\" --hidden", exe.display())
 }
 
-/// Write the autostart Run entry for `exe` (idempotent overwrite).
-pub fn set_autostart(exe: &Path) -> Result<(), String> {
-    set_run_value(AUTOSTART_VALUE_NAME, &autostart_command_line(exe))
-}
-
-/// Remove the autostart Run entry (Ok when it was already absent).
-pub fn unset_autostart() -> Result<(), String> {
-    delete_run_value(AUTOSTART_VALUE_NAME)
-}
-
-/// Current autostart Run value (`None` = not registered). The caller compares
-/// it against [`autostart_command_line`] to detect stale/foreign values.
-pub fn get_autostart() -> Result<Option<String>, String> {
-    get_run_value(AUTOSTART_VALUE_NAME)
-}
-
-// Generic helpers (value name parameterized for test isolation).
-//
-// winreg 0.56 surfaces errors as std::io::Error; missing keys/values come
-// back with ErrorKind::NotFound, a non-string type under get_value::<String>
-// with raw OS error 1901 (ERROR_BAD_FILE_TYPE).
-
-const ERROR_BAD_FILE_TYPE: i32 = 1901;
-
-fn run_key() -> Result<winreg::RegKey, String> {
-    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    hkcu.open_subkey_with_flags(RUN_KEY_PATH, winreg::enums::KEY_QUERY_VALUE | winreg::enums::KEY_SET_VALUE)
-        .map_err(|e| format!("打开注册表 {RUN_KEY_PATH} 失败: {e}"))
-}
-
-fn set_run_value(name: &str, value: &str) -> Result<(), String> {
-    run_key()?
-        .set_value(name, &value)
-        .map_err(|e| format!("写入注册表值 {name} 失败: {e}"))
-}
-
-fn get_run_value(name: &str) -> Result<Option<String>, String> {
-    match run_key()?.get_value::<String, _>(name) {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) if e.raw_os_error() == Some(ERROR_BAD_FILE_TYPE) => {
-            // The value exists but is not REG_SZ: surface it as an "exists"
-            // marker so the caller can overwrite with the canonical type.
-            Ok(Some(String::new()))
-        }
-        Err(e) => Err(format!("读取注册表值 {name} 失败: {e}")),
-    }
-}
-
-fn delete_run_value(name: &str) -> Result<(), String> {
-    match run_key()?.delete_value(name) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("删除注册表值 {name} 失败: {e}")),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// pfdownload:// protocol class (HKCU\Software\Classes\pfdownload)
-// ---------------------------------------------------------------------------
-
 /// Command template stored under `shell\open\command`: `"<exe>" "%1"` — `%1`
 /// receives the full pfdownload:// URI the OS was asked to open.
 pub fn protocol_command_line(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", exe.display())
 }
 
-/// Register (or overwrite) the pfdownload:// protocol class for `exe`.
-/// Key layout (all under HKCU, per-user registration):
-///   Classes\pfdownload            default = "URL:PolyFetch Protocol"
-///                                 "URL Protocol" = ""          (REG_SZ, empty)
-///   Classes\pfdownload\shell\open\command
-///                                 default = `"<exe>" "%1"`
-pub fn set_pfdownload_protocol(exe: &Path) -> Result<(), String> {
-    set_protocol_class(PROTOCOL_CLASS_NAME, exe)
-}
+// ---------------------------------------------------------------------------
+// Windows implementation (winreg over HKCU) — compiled only on Windows.
+// ---------------------------------------------------------------------------
 
-/// Remove the pfdownload:// protocol class tree (Ok when already absent).
-pub fn unset_pfdownload_protocol() -> Result<(), String> {
-    delete_protocol_class(PROTOCOL_CLASS_NAME)
-}
+#[cfg(windows)]
+mod imp {
+    use super::{autostart_command_line, protocol_command_line};
+    use std::path::Path;
 
-/// The registered `shell\open\command` value, or `None` when the class is
-/// absent / incomplete (missing command value = not actually functional).
-pub fn get_pfdownload_protocol() -> Result<Option<String>, String> {
-    // NOTE: the read helper takes the bare class name and builds the full
-    // path itself — passing PROTOCOL_KEY_PATH here would nest the path.
-    get_protocol_command(PROTOCOL_CLASS_NAME)
-}
+    /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+    const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// Run value name for the autostart entry.
+    const AUTOSTART_VALUE_NAME: &str = "PolyFetch";
+    /// `HKCU\Software\Classes\pfdownload` — full path from HKCU (read side).
+    ///
+    /// Kept as documentation: the read helper takes the bare class name and
+    /// builds the full path itself — passing this HKCU-relative path to the
+    /// write side would nest a literal `Software\Classes\…` subkey inside
+    /// Classes (see [`PROTOCOL_CLASS_NAME`]).
+    #[allow(dead_code)]
+    const PROTOCOL_KEY_PATH: &str = r"Software\Classes\pfdownload";
+    /// The bare class name under `HKCU\Software\Classes` (write side: keys are
+    /// created/deleted RELATIVE to the opened Classes key — passing the full
+    /// HKCU-relative path here would nest a literal `Software\Classes\…` subkey
+    /// inside Classes, a bug this constant's existence documents).
+    const PROTOCOL_CLASS_NAME: &str = "pfdownload";
 
-// Generic helpers (key name parameterized for test isolation). `class_name`
-// is RELATIVE to HKCU\Software\Classes on the write/delete side; the read
-// side opens the full path from HKCU directly.
+    // Generic helpers (value name parameterized for test isolation).
+    //
+    // winreg 0.56 surfaces errors as std::io::Error; missing keys/values come
+    // back with ErrorKind::NotFound, a non-string type under get_value::<String>
+    // with raw OS error 1901 (ERROR_BAD_FILE_TYPE).
 
-fn set_protocol_class(class_name: &str, exe: &Path) -> Result<(), String> {
-    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    let classes = hkcu
-        .open_subkey_with_flags(
-            r"Software\Classes",
-            winreg::enums::KEY_CREATE_SUB_KEY | winreg::enums::KEY_SET_VALUE,
-        )
-        .map_err(|e| format!("打开 HKCU\\Software\\Classes 失败: {e}"))?;
-    let (pf, _) = classes
-        .create_subkey(class_name)
-        .map_err(|e| format!("创建协议键 Classes\\{class_name} 失败: {e}"))?;
-    pf.set_value("", &"URL:PolyFetch Protocol")
-        .map_err(|e| format!("写协议默认值失败: {e}"))?;
-    // Empty REG_SZ marks the key as a URL protocol (shell dispatch requirement).
-    pf.set_value("URL Protocol", &"")
-        .map_err(|e| format!("写 URL Protocol 标记失败: {e}"))?;
-    let (cmd, _) = pf
-        .create_subkey(r"shell\open\command")
-        .map_err(|e| format!("创建 shell\\open\\command 失败: {e}"))?;
-    cmd.set_value("", &protocol_command_line(exe))
-        .map_err(|e| format!("写协议 command 值失败: {e}"))?;
-    Ok(())
-}
+    const ERROR_BAD_FILE_TYPE: i32 = 1901;
 
-fn get_protocol_command(class_name: &str) -> Result<Option<String>, String> {
-    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    let full_path = format!(r"Software\Classes\{class_name}");
-    let pf = match hkcu.open_subkey_with_flags(&full_path, winreg::enums::KEY_READ) {
-        Ok(k) => k,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("打开协议键 Classes\\{class_name} 失败: {e}")),
-    };
-    let cmd_key = match pf.open_subkey_with_flags(r"shell\open\command", winreg::enums::KEY_QUERY_VALUE) {
-        Ok(k) => k,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("打开协议 command 键失败: {e}")),
-    };
-    match cmd_key.get_value::<String, _>("") {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("读协议 command 值失败: {e}")),
+    pub fn run_key() -> Result<winreg::RegKey, String> {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        hkcu.open_subkey_with_flags(RUN_KEY_PATH, winreg::enums::KEY_QUERY_VALUE | winreg::enums::KEY_SET_VALUE)
+            .map_err(|e| format!("打开注册表 {RUN_KEY_PATH} 失败: {e}"))
+    }
+
+    pub fn set_run_value(name: &str, value: &str) -> Result<(), String> {
+        run_key()?
+            .set_value(name, &value)
+            .map_err(|e| format!("写入注册表值 {name} 失败: {e}"))
+    }
+
+    pub fn get_run_value(name: &str) -> Result<Option<String>, String> {
+        match run_key()?.get_value::<String, _>(name) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.raw_os_error() == Some(ERROR_BAD_FILE_TYPE) => {
+                // The value exists but is not REG_SZ: surface it as an "exists"
+                // marker so the caller can overwrite with the canonical type.
+                Ok(Some(String::new()))
+            }
+            Err(e) => Err(format!("读取注册表值 {name} 失败: {e}")),
+        }
+    }
+
+    pub fn delete_run_value(name: &str) -> Result<(), String> {
+        match run_key()?.delete_value(name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("删除注册表值 {name} 失败: {e}")),
+        }
+    }
+
+    // -- Autostart (HKCU\...\CurrentVersion\Run) production wrappers --
+
+    /// Write the autostart Run entry for `exe` (idempotent overwrite).
+    pub fn set_autostart(exe: &Path) -> Result<(), String> {
+        set_run_value(AUTOSTART_VALUE_NAME, &autostart_command_line(exe))
+    }
+
+    /// Remove the autostart Run entry (Ok when it was already absent).
+    pub fn unset_autostart() -> Result<(), String> {
+        delete_run_value(AUTOSTART_VALUE_NAME)
+    }
+
+    /// Current autostart Run value (`None` = not registered). The caller compares
+    /// it against [`autostart_command_line`] to detect stale/foreign values.
+    pub fn get_autostart() -> Result<Option<String>, String> {
+        get_run_value(AUTOSTART_VALUE_NAME)
+    }
+
+    // Generic helpers (key name parameterized for test isolation). `class_name`
+    // is RELATIVE to HKCU\Software\Classes on the write/delete side; the read
+    // side opens the full path from HKCU directly.
+
+    pub fn set_protocol_class(class_name: &str, exe: &Path) -> Result<(), String> {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let classes = hkcu
+            .open_subkey_with_flags(
+                r"Software\Classes",
+                winreg::enums::KEY_CREATE_SUB_KEY | winreg::enums::KEY_SET_VALUE,
+            )
+            .map_err(|e| format!("打开 HKCU\\Software\\Classes 失败: {e}"))?;
+        let (pf, _) = classes
+            .create_subkey(class_name)
+            .map_err(|e| format!("创建协议键 Classes\\{class_name} 失败: {e}"))?;
+        pf.set_value("", &"URL:PolyFetch Protocol")
+            .map_err(|e| format!("写协议默认值失败: {e}"))?;
+        // Empty REG_SZ marks the key as a URL protocol (shell dispatch requirement).
+        pf.set_value("URL Protocol", &"")
+            .map_err(|e| format!("写 URL Protocol 标记失败: {e}"))?;
+        let (cmd, _) = pf
+            .create_subkey(r"shell\open\command")
+            .map_err(|e| format!("创建 shell\\open\\command 失败: {e}"))?;
+        cmd.set_value("", &protocol_command_line(exe))
+            .map_err(|e| format!("写协议 command 值失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_protocol_command(class_name: &str) -> Result<Option<String>, String> {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let full_path = format!(r"Software\Classes\{class_name}");
+        let pf = match hkcu.open_subkey_with_flags(&full_path, winreg::enums::KEY_READ) {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("打开协议键 Classes\\{class_name} 失败: {e}")),
+        };
+        let cmd_key = match pf.open_subkey_with_flags(r"shell\open\command", winreg::enums::KEY_QUERY_VALUE) {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("打开协议 command 键失败: {e}")),
+        };
+        match cmd_key.get_value::<String, _>("") {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("读协议 command 值失败: {e}")),
+        }
+    }
+
+    pub fn delete_protocol_class(class_name: &str) -> Result<(), String> {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let classes = hkcu
+            .open_subkey_with_flags(r"Software\Classes", winreg::enums::KEY_WRITE)
+            .map_err(|e| format!("打开 HKCU\\Software\\Classes 失败: {e}"))?;
+        match classes.delete_subkey_all(class_name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("删除协议键 Classes\\{class_name} 失败: {e}")),
+        }
+    }
+
+    // -- pfdownload:// protocol class (HKCU\Software\Classes\pfdownload)
+    //    production wrappers --
+
+    /// Register (or overwrite) the pfdownload:// protocol class for `exe`.
+    /// Key layout (all under HKCU, per-user registration):
+    ///   Classes\pfdownload            default = "URL:PolyFetch Protocol"
+    ///                                 "URL Protocol" = ""          (REG_SZ, empty)
+    ///   Classes\pfdownload\shell\open\command
+    ///                                 default = `"<exe>" "%1"`
+    pub fn set_pfdownload_protocol(exe: &Path) -> Result<(), String> {
+        set_protocol_class(PROTOCOL_CLASS_NAME, exe)
+    }
+
+    /// Remove the pfdownload:// protocol class tree (Ok when already absent).
+    pub fn unset_pfdownload_protocol() -> Result<(), String> {
+        delete_protocol_class(PROTOCOL_CLASS_NAME)
+    }
+
+    /// The registered `shell\open\command` value, or `None` when the class is
+    /// absent / incomplete (missing command value = not actually functional).
+    pub fn get_pfdownload_protocol() -> Result<Option<String>, String> {
+        // NOTE: the read helper takes the bare class name and builds the full
+        // path itself — passing PROTOCOL_KEY_PATH here would nest the path.
+        get_protocol_command(PROTOCOL_CLASS_NAME)
     }
 }
 
-fn delete_protocol_class(class_name: &str) -> Result<(), String> {
-    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    let classes = hkcu
-        .open_subkey_with_flags(r"Software\Classes", winreg::enums::KEY_WRITE)
-        .map_err(|e| format!("打开 HKCU\\Software\\Classes 失败: {e}"))?;
-    match classes.delete_subkey_all(class_name) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("删除协议键 Classes\\{class_name} 失败: {e}")),
+#[cfg(windows)]
+pub use imp::*;
+
+// ---------------------------------------------------------------------------
+// Non-Windows stubs — same signatures, explicit "Windows only" semantics so
+// macOS/Linux builds (CI + future ports) compile with unchanged call sites.
+// ---------------------------------------------------------------------------
+
+#[cfg(not(windows))]
+mod stub {
+    use std::path::Path;
+
+    const UNSUPPORTED: &str = "此功能仅支持 Windows";
+
+    /// Write the autostart Run entry — unsupported off Windows.
+    pub fn set_autostart(_exe: &Path) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    /// Remove the autostart Run entry — unsupported off Windows.
+    pub fn unset_autostart() -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    /// Current autostart Run value — nothing is ever registered off Windows.
+    pub fn get_autostart() -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Register (or overwrite) the pfdownload:// protocol class — unsupported
+    /// off Windows.
+    pub fn set_pfdownload_protocol(_exe: &Path) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    /// Remove the pfdownload:// protocol class — unsupported off Windows.
+    pub fn unset_pfdownload_protocol() -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    /// The registered `shell\open\command` value — the class never exists off
+    /// Windows, so always `None`.
+    pub fn get_pfdownload_protocol() -> Result<Option<String>, String> {
+        Ok(None)
     }
 }
+
+#[cfg(not(windows))]
+pub use stub::*;
 
 // ---------------------------------------------------------------------------
 // pfdownload:// URI parsing
@@ -300,111 +378,14 @@ pub fn encode_pfdownload_uri(target: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Tests — registry roundtrips use dedicated test-only names and clean up.
+// Tests — parsing is pure and cross-platform; the registry roundtrips are
+// Windows-only (winreg) and live in `win_tests` below, using dedicated
+// test-only names and cleaning up after themselves.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::path::PathBuf;
-
-    /// Tests must never read/write production keys; every registry test uses
-    /// its own dedicated name. Cleanup is split PER NAME on purpose: the two
-    /// registry tests run in parallel threads, and a shared both-names sweep
-    /// from one test would delete the other test's key mid-flight.
-    const TEST_AUTOSTART_NAME: &str = "PolyFetchTest_Auto";
-    /// Bare class name (relative to HKCU\Software\Classes) for the write side.
-    const TEST_PROTOCOL_NAME: &str = "pfdownload-test";
-    /// Full HKCU path of the same key, for the read-side assertions.
-    const TEST_PROTOCOL_PATH: &str = r"Software\Classes\pfdownload-test";
-
-    /// Autostart test value only (idempotent; also kills residue from an
-    /// aborted previous run of this test).
-    fn clean_autostart_test_value() {
-        let _ = delete_run_value(TEST_AUTOSTART_NAME);
-    }
-
-    /// Protocol test key only (same policy).
-    fn clean_protocol_test_key() {
-        let _ = delete_protocol_class(TEST_PROTOCOL_NAME);
-    }
-
-    fn fake_exe() -> PathBuf {
-        // An existing path is not required by the registry helpers; any
-        // absolute-looking path with a space exercises the quoting.
-        PathBuf::from(r"C:\Program Files\PolyFetch\polyfetch.exe")
-    }
-
-    #[test]
-    fn autostart_roundtrip_write_query_delete() {
-        clean_autostart_test_value();
-        let expected = autostart_command_line(&fake_exe());
-        assert_eq!(expected, r#""C:\Program Files\PolyFetch\polyfetch.exe" --hidden"#);
-
-        // before: absent
-        let got = get_run_value(TEST_AUTOSTART_NAME).unwrap();
-        assert!(got.is_none(), "test value must start absent");
-
-        // write -> query matches
-        set_run_value(TEST_AUTOSTART_NAME, &expected).unwrap();
-        let got = get_run_value(TEST_AUTOSTART_NAME).unwrap().unwrap();
-        assert_eq!(got, expected, "queried Run value must roundtrip verbatim");
-        assert!(got.starts_with('"') && got.ends_with("--hidden"), "quoted exe + --hidden flag");
-
-        // overwrite idempotent
-        set_run_value(TEST_AUTOSTART_NAME, &expected).unwrap();
-        assert_eq!(get_run_value(TEST_AUTOSTART_NAME).unwrap().unwrap(), expected);
-
-        // delete -> absent again
-        delete_run_value(TEST_AUTOSTART_NAME).unwrap();
-        assert!(get_run_value(TEST_AUTOSTART_NAME).unwrap().is_none());
-        // second delete is Ok (absent = fine)
-        delete_run_value(TEST_AUTOSTART_NAME).unwrap();
-        clean_autostart_test_value();
-    }
-
-    #[test]
-    fn protocol_roundtrip_write_query_delete() {
-        clean_protocol_test_key();
-        let exe = fake_exe();
-        let expected = protocol_command_line(&exe);
-        assert_eq!(expected, r#""C:\Program Files\PolyFetch\polyfetch.exe" "%1""#);
-
-        // before: class absent
-        assert!(get_protocol_command(TEST_PROTOCOL_NAME).unwrap().is_none());
-
-        set_protocol_class(TEST_PROTOCOL_NAME, &exe).unwrap();
-
-        // command value roundtrips (read from the REAL HKCU-relative path)
-        let got = get_protocol_command(TEST_PROTOCOL_NAME).unwrap().unwrap();
-        assert_eq!(got, expected, "shell\\open\\command must roundtrip verbatim");
-        assert!(got.contains("%1"), "command must carry the %1 argument placeholder");
-
-        // default + URL Protocol marker present (class registration complete)
-        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-        let pf = hkcu
-            .open_subkey_with_flags(TEST_PROTOCOL_PATH, winreg::enums::KEY_READ)
-            .expect("test protocol key exists");
-        let default_value: String = pf.get_value("").expect("default value set");
-        assert_eq!(default_value, "URL:PolyFetch Protocol");
-        let url_protocol: String = pf.get_value("URL Protocol").expect("URL Protocol marker set");
-        assert_eq!(url_protocol, "", "URL Protocol is an empty REG_SZ");
-
-        // delete whole tree -> absent
-        delete_protocol_class(TEST_PROTOCOL_NAME).unwrap();
-        assert!(get_protocol_command(TEST_PROTOCOL_NAME).unwrap().is_none());
-        assert!(
-            hkcu.open_subkey_with_flags(TEST_PROTOCOL_PATH, winreg::enums::KEY_READ).is_err(),
-            "protocol class tree must be fully gone"
-        );
-        // and no nested Software\Classes\... artifact inside Classes either
-        // (the write must be relative to Classes, not HKCU)
-        let nested = hkcu
-            .open_subkey_with_flags(r"Software\Classes\Software\Classes\pfdownload-test", winreg::enums::KEY_READ);
-        assert!(nested.is_err(), "no nested Software\\Classes artifact allowed");
-        clean_protocol_test_key();
-    }
 
     #[test]
     fn parse_roundtrip_encode_decode() {
@@ -514,5 +495,112 @@ mod tests {
         let uri = encode_pfdownload_uri("http://h/a b(c).bin?x=1");
         assert_eq!(uri, "pfdownload://http%3A%2F%2Fh%2Fa%20b%28c%29.bin%3Fx%3D1");
         assert_eq!(parse_pfdownload_arg(&uri).unwrap(), "http://h/a b(c).bin?x=1");
+    }
+}
+
+/// Registry roundtrips (winreg; Windows only). Tests must never read/write
+/// production keys; every registry test uses its own dedicated name. Cleanup
+/// is split PER NAME on purpose: the two registry tests run in parallel
+/// threads, and a shared both-names sweep from one test would delete the
+/// other test's key mid-flight.
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    use std::path::PathBuf;
+
+    /// Autostart test value only (idempotent; also kills residue from an
+    /// aborted previous run of this test).
+    const TEST_AUTOSTART_NAME: &str = "PolyFetchTest_Auto";
+    /// Bare class name (relative to HKCU\Software\Classes) for the write side.
+    const TEST_PROTOCOL_NAME: &str = "pfdownload-test";
+    /// Full HKCU path of the same key, for the read-side assertions.
+    const TEST_PROTOCOL_PATH: &str = r"Software\Classes\pfdownload-test";
+
+    /// Autostart test value only (idempotent; also kills residue from an
+    /// aborted previous run of this test).
+    fn clean_autostart_test_value() {
+        let _ = delete_run_value(TEST_AUTOSTART_NAME);
+    }
+
+    /// Protocol test key only (same policy).
+    fn clean_protocol_test_key() {
+        let _ = delete_protocol_class(TEST_PROTOCOL_NAME);
+    }
+
+    fn fake_exe() -> PathBuf {
+        // An existing path is not required by the registry helpers; any
+        // absolute-looking path with a space exercises the quoting.
+        PathBuf::from(r"C:\Program Files\PolyFetch\polyfetch.exe")
+    }
+
+    #[test]
+    fn autostart_roundtrip_write_query_delete() {
+        clean_autostart_test_value();
+        let expected = autostart_command_line(&fake_exe());
+        assert_eq!(expected, r#""C:\Program Files\PolyFetch\polyfetch.exe" --hidden"#);
+
+        // before: absent
+        let got = get_run_value(TEST_AUTOSTART_NAME).unwrap();
+        assert!(got.is_none(), "test value must start absent");
+
+        // write -> query matches
+        set_run_value(TEST_AUTOSTART_NAME, &expected).unwrap();
+        let got = get_run_value(TEST_AUTOSTART_NAME).unwrap().unwrap();
+        assert_eq!(got, expected, "queried Run value must roundtrip verbatim");
+        assert!(got.starts_with('"') && got.ends_with("--hidden"), "quoted exe + --hidden flag");
+
+        // overwrite idempotent
+        set_run_value(TEST_AUTOSTART_NAME, &expected).unwrap();
+        assert_eq!(get_run_value(TEST_AUTOSTART_NAME).unwrap().unwrap(), expected);
+
+        // delete -> absent again
+        delete_run_value(TEST_AUTOSTART_NAME).unwrap();
+        assert!(get_run_value(TEST_AUTOSTART_NAME).unwrap().is_none());
+        // second delete is Ok (absent = fine)
+        delete_run_value(TEST_AUTOSTART_NAME).unwrap();
+        clean_autostart_test_value();
+    }
+
+    #[test]
+    fn protocol_roundtrip_write_query_delete() {
+        clean_protocol_test_key();
+        let exe = fake_exe();
+        let expected = protocol_command_line(&exe);
+        assert_eq!(expected, r#""C:\Program Files\PolyFetch\polyfetch.exe" "%1""#);
+
+        // before: class absent
+        assert!(get_protocol_command(TEST_PROTOCOL_NAME).unwrap().is_none());
+
+        set_protocol_class(TEST_PROTOCOL_NAME, &exe).unwrap();
+
+        // command value roundtrips (read from the REAL HKCU-relative path)
+        let got = get_protocol_command(TEST_PROTOCOL_NAME).unwrap().unwrap();
+        assert_eq!(got, expected, "shell\\open\\command must roundtrip verbatim");
+        assert!(got.contains("%1"), "command must carry the %1 argument placeholder");
+
+        // default + URL Protocol marker present (class registration complete)
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let pf = hkcu
+            .open_subkey_with_flags(TEST_PROTOCOL_PATH, winreg::enums::KEY_READ)
+            .expect("test protocol key exists");
+        let default_value: String = pf.get_value("").expect("default value set");
+        assert_eq!(default_value, "URL:PolyFetch Protocol");
+        let url_protocol: String = pf.get_value("URL Protocol").expect("URL Protocol marker set");
+        assert_eq!(url_protocol, "", "URL Protocol is an empty REG_SZ");
+
+        // delete whole tree -> absent
+        delete_protocol_class(TEST_PROTOCOL_NAME).unwrap();
+        assert!(get_protocol_command(TEST_PROTOCOL_NAME).unwrap().is_none());
+        assert!(
+            hkcu.open_subkey_with_flags(TEST_PROTOCOL_PATH, winreg::enums::KEY_READ).is_err(),
+            "protocol class tree must be fully gone"
+        );
+        // and no nested Software\Classes\... artifact inside Classes either
+        // (the write must be relative to Classes, not HKCU)
+        let nested = hkcu
+            .open_subkey_with_flags(r"Software\Classes\Software\Classes\pfdownload-test", winreg::enums::KEY_READ);
+        assert!(nested.is_err(), "no nested Software\\Classes artifact allowed");
+        clean_protocol_test_key();
     }
 }

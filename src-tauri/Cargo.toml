@@ -23,9 +23,6 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
-# HKCU registry access: autostart Run entry + pfdownload:// protocol class.
-# Community standard; already in the workspace lock as a transitive dep.
-winreg = "0.56"
 # bridge service (localhost HTTP for the browser extension; axum 0.8 is
 # already in the workspace lock via engine's dev-deps — no new crates beyond
 # what's cached, axum itself joins the runtime dep tree)
@@ -42,6 +39,13 @@ engine = { path = "../engine" }
 # features unify, no new crates)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 sha2 = "0.10"
+
+# HKCU registry access (autostart Run entry + pfdownload:// protocol class +
+# WinINET proxy detection). winreg is a Windows-only crate: gated behind
+# cfg(windows) so macOS/Linux builds compile — registry.rs / sysproxy.rs ship
+# same-signature stubs for the same public functions on non-Windows.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 
 [dev-dependencies]
 tempfile = "3"

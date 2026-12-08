@@ -20,12 +20,16 @@
 // throw-away key under HKCU\Software\Classes — NEVER against the real
 // Internet Settings key. The real-key path is covered by an #[ignore] smoke
 // test run manually by the operator.
+//
+// PLATFORM GATING: the registry read is Windows-only (winreg is a
+// `[target.'cfg(windows)'.dependencies]` entry, see Cargo.toml) and lives in
+// `mod imp` behind `#[cfg(windows)]`. The pure layers — `SystemProxyStatus`,
+// `WininetSettings`, `system_proxy_from_settings`, `parse_proxy_server` —
+// compile everywhere. On non-Windows `get_system_proxy` keeps its signature
+// and reports the disabled shape (no WinINET ⇒ no system proxy detected), so
+// the lib.rs call site is platform-independent.
 
 use serde::Serialize;
-
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-const WININET_KEY_PATH: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
 /// IPC answer of `get_system_proxy` (camelCase on the wire).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,40 +47,6 @@ pub struct SystemProxyStatus {
 pub struct WininetSettings {
     pub proxy_enable: Option<u32>,
     pub proxy_server: Option<String>,
-}
-
-/// Read ProxyEnable / ProxyServer from `hive\<path>`. Production passes the
-/// HKCU hive + [`WININET_KEY_PATH`]; tests pass their own throw-away key.
-fn read_settings_from(hive: &winreg::RegKey, path: &str) -> Result<WininetSettings, String> {
-    let key = hive
-        .open_subkey_with_flags(path, winreg::enums::KEY_QUERY_VALUE)
-        .map_err(|e| format!("打开注册表 {path} 失败: {e}"))?;
-    let proxy_enable = match key.get_value::<u32, _>("ProxyEnable") {
-        Ok(v) => Some(v),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("读取 ProxyEnable 失败: {e}")),
-    };
-    let proxy_server = match key.get_value::<String, _>("ProxyServer") {
-        Ok(v) => Some(v),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("读取 ProxyServer 失败: {e}")),
-    };
-    Ok(WininetSettings {
-        proxy_enable,
-        proxy_server,
-    })
-}
-
-/// Production read: the real (user) WinINET key, opened read-only.
-pub fn read_wininet_settings() -> Result<WininetSettings, String> {
-    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    read_settings_from(&hkcu, WININET_KEY_PATH)
-}
-
-/// Detect the current user's WinINET system proxy (read-only).
-pub fn get_system_proxy() -> Result<SystemProxyStatus, String> {
-    let settings = read_wininet_settings()?;
-    Ok(system_proxy_from_settings(&settings))
 }
 
 /// Pure decision layer over the raw registry values (unit-testable without
@@ -203,17 +173,77 @@ pub fn parse_proxy_server(raw: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Tests — parsing is pure; the registry roundtrip uses a dedicated throw-away
-// key under HKCU\Software\Classes (never the real Internet Settings key).
+// Windows implementation (WinINET over winreg) — compiled only on Windows.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod imp {
+    use super::{system_proxy_from_settings, SystemProxyStatus, WininetSettings};
+
+    /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+    const WININET_KEY_PATH: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    /// Read ProxyEnable / ProxyServer from `hive\<path>`. Production passes the
+    /// HKCU hive + the real Internet Settings path; tests pass their own
+    /// throw-away key.
+    pub fn read_settings_from(hive: &winreg::RegKey, path: &str) -> Result<WininetSettings, String> {
+        let key = hive
+            .open_subkey_with_flags(path, winreg::enums::KEY_QUERY_VALUE)
+            .map_err(|e| format!("打开注册表 {path} 失败: {e}"))?;
+        let proxy_enable = match key.get_value::<u32, _>("ProxyEnable") {
+            Ok(v) => Some(v),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("读取 ProxyEnable 失败: {e}")),
+        };
+        let proxy_server = match key.get_value::<String, _>("ProxyServer") {
+            Ok(v) => Some(v),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("读取 ProxyServer 失败: {e}")),
+        };
+        Ok(WininetSettings {
+            proxy_enable,
+            proxy_server,
+        })
+    }
+
+    /// Production read: the real (user) WinINET key, opened read-only.
+    pub fn read_wininet_settings() -> Result<WininetSettings, String> {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        read_settings_from(&hkcu, WININET_KEY_PATH)
+    }
+
+    /// Detect the current user's WinINET system proxy (read-only).
+    pub fn get_system_proxy() -> Result<SystemProxyStatus, String> {
+        let settings = read_wininet_settings()?;
+        Ok(system_proxy_from_settings(&settings))
+    }
+}
+
+#[cfg(windows)]
+pub use imp::*;
+
+// ---------------------------------------------------------------------------
+// Non-Windows stub — same signature, "no system proxy detected" semantics.
+// ---------------------------------------------------------------------------
+
+/// Non-Windows: WinINET does not exist, so no system proxy is ever detected.
+/// Reports the disabled shape through the same pure decision layer (default
+/// settings = ProxyEnable absent ⇒ `{enabled:false, proxy:None}`), keeping the
+/// lib.rs call site platform-independent.
+#[cfg(not(windows))]
+pub fn get_system_proxy() -> Result<SystemProxyStatus, String> {
+    Ok(system_proxy_from_settings(&WininetSettings::default()))
+}
+
+// ---------------------------------------------------------------------------
+// Tests — parsing and the decision layer are pure and cross-platform; the
+// registry roundtrip is Windows-only (winreg) and lives in `win_tests` below.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Dedicated test key path RELATIVE to HKCU\Software\Classes (created and
-    /// deleted by the roundtrip test only; production never touches it).
-    const TEST_KEY_PATH: &str = r"pfproxy-test\Internet Settings";
 
     #[test]
     fn parse_whole_string_form() {
@@ -312,12 +342,21 @@ mod tests {
         assert_eq!(absent.enabled, false);
         assert_eq!(absent.proxy, None);
     }
+}
 
-    /// Registry roundtrip through the injectable read: create a dedicated
-    /// test key (under Classes, NOT Internet Settings), write both value
-    /// shapes, read them back through `read_settings_from`, then delete the
-    /// whole tree. Cleanup is unconditional (also kills residue from an
-    /// aborted previous run).
+/// Registry roundtrip through the injectable read (winreg; Windows only):
+/// create a dedicated test key (under Classes, NOT Internet Settings), write
+/// both value shapes, read them back through `read_settings_from`, then
+/// delete the whole tree. Cleanup is unconditional (also kills residue from
+/// an aborted previous run).
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    /// Dedicated test key path RELATIVE to HKCU\Software\Classes (created and
+    /// deleted by the roundtrip test only; production never touches it).
+    const TEST_KEY_PATH: &str = r"pfproxy-test\Internet Settings";
+
     #[test]
     fn registry_read_roundtrip_on_test_key() {
         let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);

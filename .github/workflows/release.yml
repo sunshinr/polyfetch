@@ -17,8 +17,10 @@ jobs:
         include:
           - platform: macos-latest      # Apple Silicon (aarch64)
             rust-target: aarch64-apple-darwin
-          - platform: macos-13          # Intel (x86_64)
-            rust-target: x86_64-apple-darwin
+          - platform: macos-latest      # Intel dmg: x86_64 cross-compiled on the
+            rust-target: x86_64-apple-darwin  # arm64 runner (same path as the
+            # official universal-apple-darwin template); macos-13 (Intel) has
+            # been queue-starved for hours on end, blocking releases.
           - platform: windows-latest    # Windows NSIS installer
             rust-target: ''
     runs-on: ${{ matrix.platform }}
